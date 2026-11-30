@@ -57,6 +57,12 @@ export const balanceWindowSchema = z.catchall(
     runsOut: z.optional(z.number()),
     resetsAt: z.optional(z.string()),
     text: z.optional(z.boolean()),
+    // 钱包与无限额度：上游卡片里 balance 是“还剩多少”、
+    // unlimited 是“没有上限”，两者的 used 都不是已用比例。
+    unlimited: z.optional(z.boolean()),
+    balance: z.optional(z.number()),
+    spent: z.optional(z.number()),
+    spentSince: z.optional(z.string()),
   }),
   z.unknown(),
 )
@@ -68,7 +74,9 @@ export const balanceAccountSchema = z.catchall(
     icon: z.optional(z.string()),
     plan: z.optional(z.string()),
     user: z.optional(z.string()),
-    windows: z._default(z.array(balanceWindowSchema), []),
+    // Go 的卡片里 windows 没有 omitempty，没有窗口的账户可能是 null；
+    // 一个账户的形状不对不该让整份响应退回 fixture，所以这里兜底成空数组。
+    windows: z.catch(z._default(z.array(balanceWindowSchema), []), []),
     error: z.optional(z.string()),
     pluginError: z.optional(z.boolean()),
     balance: z.optional(z.string()),

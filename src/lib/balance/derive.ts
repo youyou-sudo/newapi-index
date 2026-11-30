@@ -1,4 +1,7 @@
 import {
+  currencySymbolOf,
+  formatQuotaAmount,
+  formatQuotaNumber,
   formatQuotaPair,
   maskAccountIdentifier,
   parseDisplayNumbers,
@@ -54,10 +57,16 @@ function ratioOf(used: number, limit: number): number | null {
  * 画成 100% 的红条——这正是卡片看起来“数字和进度条互相打架”的原因。
  */
 const REMAINING_DISPLAY = /^\s*(?:剩|剩余|剩餘|remaining|left)(?:\s|$)/i
+/**
+ * 另一种剩余口径把剩余量写在前面：“$98.67 left of $100.00”（OpenKodo 的月额度）。
+ * 这时第一个数字是剩余，不是已用；按字面求商会把 1.3% 画成 98.7%。
+ */
+const REMAINING_OF = /\d[\d.,]*\s*[kKmM]?\s*(?:left|remaining)\s+of\b/i
 
 function isRemainingDisplay(window: BalanceWindow): boolean {
   if (window.text === true) return true
-  return REMAINING_DISPLAY.test(window.display ?? '')
+  const display = window.display ?? ''
+  return REMAINING_DISPLAY.test(display) || REMAINING_OF.test(display)
 }
 
 interface WindowAmounts {
@@ -71,6 +80,12 @@ interface WindowAmounts {
  * amount（绝对量）> used（百分比口径，见 types.ts）。
  */
 function resolveAmounts(window: BalanceWindow): WindowAmounts {
+  // 钱包余额与无限额度没有“已用 / 总量”：display 里可能只有一个数字
+  // （“$12.34”），按字面拆成两个数字或按 used=0 算都会画出假的进度条。
+  if (window.unlimited === true) return { used: null, limit: null, ratio: null }
+  if (typeof window.balance === 'number') {
+    return { used: null, limit: null, ratio: null }
+  }
   const parsed = parseDisplayNumbers(window.display)
   if (parsed) {
     const [first, total] = parsed
@@ -127,6 +142,9 @@ const DISPLAY_UNIT_TAIL = /(?:^|[\s/])([A-Za-z][A-Za-z0-9._-]*)\s*$/
 
 function inferUnit(window: BalanceWindow, limit: number | null): string | null {
   if (window.unit) return window.unit
+  // 中转站把货币写在 display 里（"$0.73 / $25.00"），没有 unit 字段。
+  const currency = currencySymbolOf(window.display)
+  if (currency) return currency
   const tail = DISPLAY_UNIT_TAIL.exec(window.display?.trim() ?? '')?.[1]
   if (tail) return tail
   if (/tokens?/i.test(window.name) && limit !== null && limit >= 10_000) return 'tokens'
@@ -142,21 +160,49 @@ export function toWindowView(window: BalanceWindow, nowMs: number): WindowView {
 
   const { used, limit, ratio } = resolveAmounts(window)
   const percent = ratio === null ? null : clampPercent(ratio * 100)
-  const unit = inferUnit(window, limit)
+  const balance = typeof window.balance === 'number' ? window.balance : null
+  const spent = typeof window.spent === 'number' ? window.spent : null
+  // 钱包的 unit 是上游明说的（USD、points）；display 末尾可能只是 “left”，
+  // 不能把它当单位。
+  const unit =
+    balance !== null ? (window.unit?.trim() || null) : inferUnit(window, limit)
 
-  // 统一口径：一律显示“已用 / 总量”，不再把上游的“剩 N / N”原样贴在一个
-  // 100% 的进度条旁边。算不出总量时才退回上游原文。
+  const mode: WindowView['mode'] =
+    window.unlimited === true
+      ? 'unlimited'
+      : balance !== null
+        ? 'balance'
+        : ratio !== null
+          ? 'share'
+          : 'text'
+
+  // share 统一口径：显示“已用 / 总量”，不把上游的“剩 N / N”贴在 100% 的条旁。
+  // 钱包与无限额度没有总量可写，只能显示剩多少 / 无限；纯文字窗口退回上游原文。
+  const wallet =
+    balance === null
+      ? null
+      : `剩 ${formatQuotaAmount(balance, unit)}`
   const display =
-    formatQuotaPair(used, limit, unit) ?? window.display?.trim() ?? '未提供额度'
+    mode === 'unlimited'
+      ? window.display?.trim() || '无限'
+      : mode === 'balance'
+        ? (wallet ?? '未提供额度')
+        : (formatQuotaPair(used, limit, unit) ??
+          window.display?.trim() ??
+          '未提供额度')
 
   return {
     name: window.name,
     display,
+    mode,
     used,
     limit,
     unit,
     ratio,
     percent,
+    balance,
+    spent,
+    spentSince: window.spentSince ?? null,
     remaining:
       used !== null && limit !== null && limit > 0
         ? Math.max(0, limit - used)
@@ -216,6 +262,8 @@ export function toAccountView(
     renew: account.renew ?? null,
     readAt: account.readAt ?? null,
     windows,
+    // 没有窗口、只有一条余额：上游的余额卡片（中转站 OpenKodo 等）。
+    balanceOnly: windows.length === 0 && Boolean(account.balance?.trim()),
     usagePercent,
     remainingPercent: usagePercent === null ? null : clampPercent(100 - usagePercent),
     nextResetAt:
@@ -353,3 +401,5 @@ export function buildDashboard(
     totalAccounts: all.length,
   }
 }
+
+// I have nothing but my burger and I want nothing more
