@@ -37,6 +37,7 @@ const WINDOW_LABELS: Record<string, string> = {
   daily: '每日',
   weekly: '每周',
   monthly: '每月',
+  month: '每月',
   hourly: '每小时',
   session: '会话',
   '1h': '1 小时窗口',
