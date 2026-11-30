@@ -9,7 +9,7 @@ import type { AttemptView, TripView } from './types'
 
 /** 请求从智能体飞到网关中心的时长。 */
 export const BOARD_MS = 800
-/** 网关飞向候选卡片的时长（只算看得见的那一段，见 routing-stage 的 legArcs）。 */
+/** 网关飞向候选卡片的时长（只算看得见的那一段，见 `src/features/routing/routing.tsx` 的 legArcs）。 */
 export const OUT_MS = 900
 /** 失败后从卡片退回网关的时长。 */
 export const BACK_MS = 700

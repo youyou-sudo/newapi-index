@@ -8,7 +8,7 @@
 - **URL 搜索参数归一化**：零依赖手写解析器 `src/lib/balance/search.ts` 决定 `q/status/sort/view` 的默认值与非法值回落；路由层的 Elysia schema 只做“这是不是字符串”的把关，长度、枚举与回落规则只有这一套，服务端、浏览器与测试共用。
 - **路由 loader 取数**：`src/pages/page.tsx` 的 `.loader()` 直接调用 server-only 数据层（`src/server/balance.server.ts`：TTL 缓存 + single-flight + fixture 降级；缓存过期时在 loader 里 **await** 一次上游刷新），**没有 server function、没有 `/api`**。
 - **路由轨迹增量**：loader 只等 800 ms 的路由种子（超时先渲染骨架），浏览器挂载后轮询同源 `GET /feed/routing?after=<seq>`；上游登录 cookie 与打码都留在服务端。
-- **长开页面原地刷新（60 秒一次）**：`src/features/dashboard/use-dashboard-refresh.ts` 每 60 秒刷新一轮（页面隐藏时暂停、失败指数退避、上限 120 秒），一轮 = 先 `POST /feed/refresh?reload=0` 让服务端 ISR 条目失效（**不**强制重读上游，余额仍受 30 秒 TTL 保护）+ 再 `router.refresh()` 重跑当前路由 loader 并原地更新组件树（不新增历史、不重置滚动、不丢搜索框输入）。**只调 `router.refresh()` 是不够的**：ISR 条目在 60 秒内是共享缓存，刷出来的还是页面加载时那份快照，浏览器还会按 `stale-while-revalidate` 直接复用上一轮 body——两者叠起来就是“页面每分钟都发请求、显示的数据却一直是一两分钟前”的那个 bug。现在 SPA 数据响应在 `src/server.ts` 里被 `app.wrap()` 改成 `no-store`（文档的 ISR 缓存头不受影响），每一轮拿到的都是这一次渲染的结果。
+- **长开页面原地刷新（60 秒一次）**：`src/pages/page.tsx` 的 `useDashboardRefresh` 每 60 秒刷新一轮（页面隐藏时暂停、失败指数退避、上限 120 秒），一轮 = 先 `POST /feed/refresh?reload=0` 让服务端 ISR 条目失效（**不**强制重读上游，余额仍受 30 秒 TTL 保护）+ 再 `router.refresh()` 重跑当前路由 loader 并原地更新组件树（不新增历史、不重置滚动、不丢搜索框输入）。**只调 `router.refresh()` 是不够的**：ISR 条目在 60 秒内是共享缓存，刷出来的还是页面加载时那份快照，浏览器还会按 `stale-while-revalidate` 直接复用上一轮 body——两者叠起来就是“页面每分钟都发请求、显示的数据却一直是一两分钟前”的那个 bug。现在 SPA 数据响应在 `src/server.ts` 里被 `app.wrap()` 改成 `no-store`（文档的 ISR 缓存头不受影响），每一轮拿到的都是这一次渲染的结果。
 - **手动刷新按钮（也算一次更新）**：工具栏右侧的「刷新」按钮先 `POST /feed/refresh`——服务端强制重读一次上游余额（跳过 TTL）并 `revalidatePath('/', 'page')` 清掉首页 ISR 条目——再 `router.refresh()` 原地重跑 loader；完成时把自动更新的 60 秒节奏从头算起，所以不会出现“刚点完几秒又自动刷一次”。`/feed/refresh` 是除 `/feed/routing` 外唯一允许的客户端请求，且它不返回账户数据。
 - **完整文档渲染**：`layout.tsx` 的 `.layout()` 输出完整 `<html>`（head 元信息、宿主主题桥接脚本、body、`<Scripts />`）；页面 `.head()` 只改 `<head>`，不再自己写文档骨架。
 - **账号打码**：上游 `user` 字段（邮箱、用户名、手机号）在服务端整体替换为**与原文等长的 `*`**，不留前后缀、数字或域名，之后才进入 loader data 与 HTML；账户名（如 WorkBuddy）保持正常展示。账户 id 是 `provider::<哈希>`，不含原始身份。
@@ -17,7 +17,7 @@
 - **new-api 风格 UI**：Tailwind CSS v4 + oklch 设计令牌、rounded-2xl 卡片、ring 边框；字体直接沿用 new-api 的字体令牌值（`--font-ui-sans: sans-serif`，serif 链与 new-api 相同），不下载任何 web font，正文与标题都由用户机器自带的系统字体渲染；深/浅色由 new-api 宿主通过 `postMessage` 决定，独立打开时跟随系统。
 - **首页排版**：小窝文案（标题 → 欢迎语 → 叙事段落 → 高亮召唤语 → 契约提示）→ 进入控制台的按钮（`resolveNewApiDashboardHref()`，运行时读 `VITE_NEWAPI_DASHBOARD_URL`，`target="_top"` 跳出 sandbox iframe）→ 账户分区（本地搜索/筛选与账户列表合并在同一张卡片内）→ 用量概览；顶部不设导航栏，也不提供主题切换按钮。
 - **搜索在已加载的列表上做**：搜索框直接过滤当前 payload（`applyDashboardFilters()`），输入即筛、不发请求，清空搜索立刻回到完整列表。表单仍是 `action="/" method="get"`，禁用 JS 时提交由服务端渲染同一份过滤结果；URL 里的 `q` 只作为首屏初值。
-- **筛选与排序是纯本地状态**：「全部 / 正常 / 异常」、排序、网格/列表视图都由 `dashboard-page.tsx` 的 `useState` 承接，直接作用在“全部”的那一份 loader payload 上——**切换不发任何请求**，也不写回 URL。URL 里的 `status/sort/view` 仍会被解析（分享链接、前进后退、禁用 JS 的表单提交），只是浏览器内的点击不再改地址栏。
+- **筛选与排序是纯本地状态**：「全部 / 正常 / 异常」、排序、网格/列表视图都由 `src/pages/page.tsx` 的 `DashboardPage` 用 `useState` 承接，直接作用在“全部”的那一份 loader payload 上——**切换不发任何请求**，也不写回 URL。URL 里的 `status/sort/view` 仍会被解析（分享链接、前进后退、禁用 JS 的表单提交），只是浏览器内的点击不再改地址栏。
 - **账户数据更新时间**：网格卡片与列表行都显示上游返回的 `readAt`（每个账户数据的实际抓取时间，按 `Asia/Shanghai` 格式化），与「最近读取」排序同源；数据源没有返回时间时该行自动隐藏。Hero 显示 `source.fetchedAt`（快照抓取时间）和每秒重算的“x 秒前更新”；`缓存命中 / 已重新拉取` 这类生成时状态只放在 title 里，避免 ISR 缓存页把某个静态状态一直挂在那里。
 - **不展示每日/累计用量**：上游余额接口只返回额度窗口、额度与重置时间，不包含每日用量数据。面板因此不提供 7 / 14 / 30 天区间筛选、每日用量柱状图和累计用量统计，避免把并不存在的数据展示给用户；用量信息只来自各账户的额度窗口（已用比例、剩余额度与重置倒计时）。
 - **额度窗口口径归一化**（`src/lib/balance/derive.ts` 的 `toWindowView`）：上游 `display` 有三种写法混用——“已用 / 总量”、“剩余 / 总量”（DeepAI 的 `剩 193 / 193 theos` + `text: true`）、只有百分比没有总量；`used` 是**已用百分比**而不是绝对量，绝对量在 `amount`。卡片统一按 `display` → `amount` → `used` 的顺序归一，只渲染一条“已用 / 总量 单位”，所以“剩 N / N”不会再被画成 100% 的红条，`73.48 / 4849` 也不会被算成 1.5%。`resetsAt`（周期重置）与 `runsOutAt`（额度到期）分别写成“后重置 / 后到期”。窗口名按档位翻译（`Credits` → 积分、`deepseek-v4.1-flash tokens (est.)` → `deepseek-v4.1-flash Token 估算`），不认识的才原样显示；所有窗口都展示，不再折叠成“另有 N 个额度窗口未显示”。只有余额的中转站账户（OpenKodo 等，上游的 kind: balance 卡片）没有额度窗口，卡片把余额当主读数显示成「可用余额」，不再显示「暂未返回额度窗口」；钱包窗口（balance / spent）、unlimited 与纯文字窗口同样不画进度条，与上游额度卡片的 quotaNoShare() 口径一致。美元等货币额度保留 $ 前缀（$0.73 / $25）；上游把剩余写在前面时（$98.67 left of $100.00）按剩余解析，不会再画成 98.7% 已用。
@@ -79,10 +79,10 @@ Bun 启动时会自动读取仓库根目录的 `.env`；平台注入的环境变
 src/pages/          文件式路由（nextjs 风格）：layout.tsx（文档外壳）、page.tsx（首页 ISR）、error.tsx / not-found.tsx（目录边界）
 src/server.ts       Elysia 入口：onRequest CORS + 预检、app.wrap() 把 SPA 数据响应改成 no-store、挂 /feed/routing 与 /feed/refresh、挂 furin、--healthcheck
 src/api/routing.ts  GET /feed/routing?after=N（增量轨迹，no-store）
-src/api/refresh.ts  POST /feed/refresh[?reload=0]（revalidatePath + 按需强制重读上游，no-store）
+src/api/dashboard.ts POST /feed/refresh[?reload=0]（revalidatePath + 按需强制重读上游，no-store）
 src/server/         server-only 数据层：balance.server.ts、routing.server.ts、reveal.server.ts
 src/lib/            纯逻辑：balance/*（schema/derive/format/auth/search）、routing/*（derive/geometry/timeline/types）、theme.ts
-src/features/       页面与组件：dashboard/*、routing/*
+src/features/       路由文件之外的局部模块：dashboard/*（labels、refresh-request、sort-select 懒加载块）、routing/*（routing.tsx + 纯函数 labels/ghosts/motion/wiring）
 src/components/     UI 原语、AppLayout、DefaultCatchBoundary、NotFound
 src/styles/app.css  Tailwind 入口、设计令牌、动效与 reduced-motion 白名单
 bunfig.toml         开发期 Bun 配置（[serve.static] 插件与 FURIN_PUBLIC_* 前缀）

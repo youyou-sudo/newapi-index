@@ -207,6 +207,19 @@ function fileText(file) {
   }
 }
 
+// 页面路由与它的局部组件在同一个文件里（单文件特性闭环）：断言按组件区块截取，
+// 口径与拆分前一致，避免把整份文件当成某一个组件来检查。
+function sectionOf(text, startMarker, endMarker) {
+  const start = text.indexOf(startMarker)
+  if (start === -1) return ''
+  const end = endMarker ? text.indexOf(endMarker, start + 1) : -1
+  return end === -1 ? text.slice(start) : text.slice(start, end)
+}
+
+function routePageSource() {
+  return fileText(path.join(ROOT, 'src', 'pages', 'page.tsx'))
+}
+
 function containsBrand(text) {
   return text.toLowerCase().indexOf(FORBIDDEN_BRAND) !== -1
 }
@@ -1274,8 +1287,8 @@ async function runChecks() {
   })
 
   await check('C26', 'search and filters are local state (no navigation); page data refreshes via router.refresh(); client may only call /feed/routing (data) and /feed/refresh (cache invalidation)', async () => {
-    const toolbar = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'dashboard-toolbar.tsx'))
-    const page = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'dashboard-page.tsx'))
+    const toolbar = sectionOf(routePageSource(), 'export function DashboardToolbar', 'export function SummaryStats')
+    const page = sectionOf(routePageSource(), 'export function DashboardPage', 'const RISE_START_MS')
     const toolbarReset = (toolbar.match(/resetScroll:\s*false/g) || []).length
     const pageReset = (page.match(/resetScroll:\s*false/g) || []).length
     // 搜索与筛选都只改本地状态：列表来自“全部”的那一份 payload，输入/点击都不
@@ -1297,9 +1310,9 @@ async function runChecks() {
     assert(page.indexOf('useState<DashboardSearch[\'status\']>') !== -1, 'page does not hold the status filter as local state')
     // 长驻 iframe 靠 furin 的原地 refresh 跟上新数据：重跑 loader、不新增历史、
     // 不重置滚动，也绝不直接打上游。真正的网络请求只属于路由层。
-    const refreshHook = path.join(ROOT, 'src', 'features', 'dashboard', 'use-dashboard-refresh.ts')
-    assert(existsSync(refreshHook), 'src/features/dashboard/use-dashboard-refresh.ts is missing (60s in-place refresh)')
-    const refreshHookText = fileText(refreshHook)
+    // 刷新钩子与页面同一个路由文件，按区块截取后再断言（口径与拆分前一致）。
+    const refreshHookText = sectionOf(routePageSource(), 'export function useDashboardRefresh', 'export function secondsBetween')
+    assert(refreshHookText.length > 0, 'src/pages/page.tsx is missing useDashboardRefresh (60s in-place refresh)')
     assert(refreshHookText.indexOf('router.refresh()') !== -1, 'dashboard refresh hook does not call router.refresh()')
     assert(refreshHookText.indexOf('fetch(') === -1, 'dashboard refresh hook must not fetch upstream directly')
     // 节奏是 60 秒一轮（和 ISR 的 revalidate 对齐），不是“越快越好”。
@@ -1332,7 +1345,7 @@ async function runChecks() {
       path.join(ROOT, 'src'),
       (full) => /\.(ts|tsx)$/.test(full) && full.indexOf('__tests__') === -1,
     ).filter((file) => serverOnlyRoots.every((root) => file.indexOf(root) !== 0))
-    const streamFile = path.join(ROOT, 'src', 'features', 'routing', 'use-routing-stream.ts')
+    const streamFile = path.join(ROOT, 'src', 'features', 'routing', 'routing.tsx')
     // 手动刷新是唯一的第二条客户端请求：它不取数据，只 POST 一次让服务端失效缓存。
     const refreshRequestFile = path.join(ROOT, 'src', 'features', 'dashboard', 'refresh-request.ts')
     assert(existsSync(refreshRequestFile), 'src/features/dashboard/refresh-request.ts is missing (manual refresh request)')
@@ -1600,13 +1613,13 @@ async function runChecks() {
 
   // --- manual refresh button (POST /feed/refresh) --------------------------
   await check('C41', 'manual refresh endpoint invalidates the ISR entry so the page can refresh without a reload', async () => {
-    const apiSource = fileText(path.join(ROOT, 'src', 'api', 'refresh.ts'))
-    assert(apiSource.indexOf("'/feed/refresh'") !== -1, 'src/api/refresh.ts does not register /feed/refresh')
+    const apiSource = fileText(path.join(ROOT, 'src', 'api', 'dashboard.ts'))
+    assert(apiSource.indexOf("'/feed/refresh'") !== -1, 'src/api/dashboard.ts does not register /feed/refresh')
     assert(apiSource.indexOf('revalidatePath') !== -1, 'refresh API does not invalidate the page cache')
     assert(apiSource.indexOf('reloadBalanceSnapshot') !== -1, 'refresh API does not force an upstream read')
     const requestSource = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'refresh-request.ts'))
     assert(requestSource.indexOf("'/feed/refresh'") !== -1, 'client refresh helper does not call /feed/refresh')
-    const toolbarSource = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'dashboard-toolbar.tsx'))
+    const toolbarSource = sectionOf(routePageSource(), 'export function DashboardToolbar', 'export function SummaryStats')
     assert(toolbarSource.indexOf('onRefresh') !== -1, 'toolbar has no refresh button wiring')
     const response = await fetch(BASE + '/feed/refresh', {
       method: 'POST',
@@ -1947,8 +1960,8 @@ async function runChecks() {
   })
 
   await check('C36', 'search filters the loaded list locally: no navigation, no request and no debounce', async () => {
-    const toolbar = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'dashboard-toolbar.tsx'))
-    const page = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'dashboard-page.tsx'))
+    const toolbar = sectionOf(routePageSource(), 'export function DashboardToolbar', 'export function SummaryStats')
+    const page = sectionOf(routePageSource(), 'export function DashboardPage', 'const RISE_START_MS')
     const code = toolbar.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '')
     assert(code.indexOf('setTimeout') === -1 && code.indexOf('window.setTimeout') === -1, 'setTimeout/debounce timer remains in the toolbar')
     assert(code.toLowerCase().indexOf('debounce') === -1, 'debounce logic remains in the toolbar')

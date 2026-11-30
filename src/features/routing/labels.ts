@@ -51,7 +51,7 @@ export function bareModel(model: string): string {
  *
  * 长 id（deepseek-v4.1-flash-sg）去掉厂商前缀还剩“v4.1-flash-sg”，足够认出是哪个
  * 模型；短 id（gpt-4o）去掉前缀只剩“4o”，反而更认不出，所以只在 id 至少三段时
- * 才去前缀（见 `src/features/routing/stage-nodes.tsx` 的 AgentNode）。
+ * 才去前缀（见 `src/features/routing/routing.tsx` 的 AgentNode）。
  */
 export function compactModelLabel(model: string): string {
   const bare = bareModel(model)

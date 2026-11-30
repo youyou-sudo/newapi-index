@@ -3,7 +3,7 @@
  *
  * 这是仓库里除 `/feed/routing` 之外唯一允许的客户端 `fetch`，而且它**不取数据**：
  * 只让服务端的 ISR 条目失效（必要时强制重读上游），真正的页面数据仍然由
- * `router.refresh()` 重跑 loader 拿回来（见 `use-dashboard-refresh.ts`）。
+ * `router.refresh()` 重跑 loader 拿回来（见 `src/pages/page.tsx` 的 `useDashboardRefresh`）。
  *
  * 为什么必须走一次网络：ISR 的 60 秒条目与余额快照的 30 秒 TTL 都在服务端进程里，
  * 浏览器没有办法只靠一次路由刷新让它们失效——`router.refresh()` 只会打到已有条目，

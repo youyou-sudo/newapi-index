@@ -178,7 +178,7 @@ function refresh(): Promise<RefreshResult> {
  *    时**等这次上游读取完成再返回**。必须在 loader 里 await——如果像以前那样先返回
  *    旧数据、再 `void refresh()`，ISR 再生成拿到的还是过期快照，会把过期数据写进
  *    新的 HTML，过期徽标就会一直挂着。长驻 iframe 由
- *    `src/features/dashboard/use-dashboard-refresh.ts` 定时 `router.refresh()` 把
+ *    `src/pages/page.tsx` 的 `useDashboardRefresh` 定时 `router.refresh()` 把
  *    最新一轮 loader 结果拉回来。
  *
  * 并发调用共享同一次上游读取（single-flight，见 refresh()）；超时/失败永不
@@ -196,7 +196,7 @@ export async function loadBalanceSnapshot(): Promise<BalanceSnapshot> {
 }
 
 /**
- * 强制重读上游并写回缓存（首页“刷新”按钮用，见 `src/api/refresh.ts`）。
+ * 强制重读上游并写回缓存（首页“刷新”按钮用，见 `src/api/dashboard.ts`）。
  *
  * 和 `loadBalanceSnapshot()` 的唯一区别是**跳过 TTL**：即使缓存还新鲜也重读一次。
  * 手动刷新必须这样，否则用户点完按钮 30 秒内拿到的仍是旧快照。并发调用共享同一次

@@ -3,7 +3,7 @@ import { Elysia, t } from 'elysia'
 import { loadBalanceSnapshot, reloadBalanceSnapshot } from '~/server/balance.server'
 
 /**
- * 缓存失效接口：让服务端的缓存失效，但不搬运数据。
+ * 仪表盘域的缓存失效接口：让服务端的缓存失效，但不搬运数据。
  *
  * 页面数据仍然只有一条通路（路由 loader）。这个 POST 只做两件服务端的事：
  *
@@ -14,7 +14,7 @@ import { loadBalanceSnapshot, reloadBalanceSnapshot } from '~/server/balance.ser
  *
  * 浏览器随后调用 `router.refresh()` 原地重跑 loader，就能拿到刚写进缓存的快照。
  * 少了这两步，ISR 的 60 秒条目会让“刷新”看起来没有反应——长驻页面的自动刷新
- * （`useDashboardRefresh`）也走这里，否则它每 30 秒拿回的仍是页面加载时那份快照。
+ * （`src/pages/page.tsx` 里的 `useDashboardRefresh`）也走这里。
  *
  * 两种调用方的差别只有一个 `reload` 开关：
  *
@@ -25,7 +25,7 @@ import { loadBalanceSnapshot, reloadBalanceSnapshot } from '~/server/balance.ser
  * 路径刻意放在根路径下（`/feed/refresh`）而不是 `/api/*`：客户端产物里不允许
  * 出现 `/api/`，仓库约定所有给浏览器用的接口都挂在 `/feed/` 下。
  */
-export const refreshApi = new Elysia({ name: 'refresh-api' }).post(
+export const dashboardApi = new Elysia({ name: 'dashboard-api' }).post(
   '/feed/refresh',
   {
     query: t.Object({
