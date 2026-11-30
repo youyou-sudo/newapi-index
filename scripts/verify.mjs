@@ -667,8 +667,10 @@ async function runChecks() {
     // （src/features/dashboard/__tests__/refresh-request.test.ts），额度窗口口径
     // 归一化 +9（剩 N / N、amount、expires、单位补齐、配额数字压缩）与窗口名/
     // 重置文案 +4（src/features/dashboard/__tests__/labels.test.ts），
-    // 现在是 151 / 14 个文件。以后加测试必须同步抬高这个数字。
-    assert(testCount >= 151, 'expected at least 151 passing tests, got ' + testCount + ': ' + cleanOutput.slice(-300))
+    // 中转站钱包余额 / 无限额度 / 纯文字窗口 +8（含 windows: null 兜底），
+    // 货币符号与 left of 剩余口径 +2（OpenKodo 的美元额度），
+    // 现在是 162 / 14 个文件。以后加测试必须同步抬高这个数字。
+    assert(testCount >= 162, 'expected at least 162 passing tests, got ' + testCount + ': ' + cleanOutput.slice(-300))
     const testSource = fileText(path.join(ROOT, 'src', 'lib', 'balance', '__tests__', 'derive.test.ts'))
     assert(testSource.indexOf('maskAccountIdentifier') !== -1, 'masking helper is not unit-tested')
     assert(testSource.toLowerCase().indexOf('account identifier masking') !== -1, 'masking test suite is missing')
