@@ -1268,26 +1268,30 @@ async function runChecks() {
       },
     }
     const canonical = redirects.length > 0 ? ' (default params canonicalised: ' + redirects.join(' -> ') + ')' : ''
-    return 'form action="/" method="get" data-server-search + hidden status/sort/view only + submit; GET ?q=open and ?status=error filter server-side; ?q=open&sort=usage&view=list preserves sort/view; no 统计区间/累计用量/天用量 and no daily-bars component' + canonical
+    return 'form action="/" method="get" data-server-search + hidden status/sort/view only + submit; GET ?q=open and ?status=error render the narrowed list server-side through the same local filter; ?q=open&sort=usage&view=list preserves sort/view; no 统计区间/累计用量/天用量 and no daily-bars component' + canonical
   })
 
-  await check('C26', 'navigation keeps scroll (resetScroll:false); page data refreshes via router.refresh(); client may only call /feed/routing (data) and /feed/refresh (cache invalidation)', async () => {
+  await check('C26', 'search and filters are local state (no navigation); page data refreshes via router.refresh(); client may only call /feed/routing (data) and /feed/refresh (cache invalidation)', async () => {
     const toolbar = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'dashboard-toolbar.tsx'))
     const page = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'dashboard-page.tsx'))
     const toolbarReset = (toolbar.match(/resetScroll:\s*false/g) || []).length
     const pageReset = (page.match(/resetScroll:\s*false/g) || []).length
-    // 提交搜索仍然是 furin 的客户端 navigation；要守住的是“任何变化都不许把页面
-    // 滚回顶部”，以及筛选切换不再导航（它们只改本地状态）。
-    assert(toolbarReset >= 1, 'expected resetScroll:false in the toolbar navigation, found ' + toolbarReset)
-    assert(pageReset >= 1, 'expected resetScroll:false on the empty-state reset, found ' + pageReset)
+    // 搜索与筛选都只改本地状态：列表来自“全部”的那一份 payload，输入/点击都不
+    // 产生任何 URL 导航，所以工具栏与页面里不该再有 resetScroll 的导航配置。
+    assert(toolbarReset === 0, 'toolbar still configures resetScroll; search/filters must not navigate, found ' + toolbarReset)
+    assert(pageReset === 0, 'page still configures resetScroll; clearing filters must not navigate, found ' + pageReset)
     assert(toolbar.indexOf('resetScroll: true') === -1, 'a resetScroll:true navigation remains in the toolbar')
     assert(page.indexOf('resetScroll: true') === -1, 'a resetScroll:true navigation remains in the page')
-    // 筛选（status/sort/view）必须是本地状态：工具栏把变化交给 onFilterChange，
-    // 由 dashboard-page.tsx 的 useState 承接，不产生任何 URL 导航/数据请求。
+    // 搜索词与筛选（status/sort/view）必须是本地状态：工具栏把变化交给
+    // onQueryChange / onFilterChange，由 dashboard-page.tsx 的 useState 承接，
+    // 不产生任何 URL 导航/数据请求。
+    assert(toolbar.indexOf('onQueryChange') !== -1, 'toolbar no longer reports the search text locally')
     assert(toolbar.indexOf('onFilterChange') !== -1, 'toolbar no longer reports filter changes locally')
-    assert(toolbar.indexOf('commitSearch({ status') === -1, 'status filter still navigates (would refetch)')
-    assert(toolbar.indexOf('commitSearch({ sort') === -1, 'sort filter still navigates (would refetch)')
-    assert(toolbar.indexOf('commitSearch({ view') === -1, 'view filter still navigates (would refetch)')
+    assert(toolbar.indexOf('navigate') === -1, 'toolbar still navigates; search must filter the loaded list locally')
+    assert(page.indexOf('navigate') === -1, 'page still navigates; search/filters must stay local')
+    assert(page.indexOf('commitSearch') === -1, 'a search-commit navigation path remains in the page')
+    assert(toolbar.indexOf('commitSearch') === -1, 'a search-commit navigation path remains in the toolbar')
+    assert(page.indexOf('useState(search.q)') !== -1, 'page does not hold the search text as local state')
     assert(page.indexOf('useState<DashboardSearch[\'status\']>') !== -1, 'page does not hold the status filter as local state')
     // 长驻 iframe 靠 furin 的原地 refresh 跟上新数据：重跑 loader、不新增历史、
     // 不重置滚动，也绝不直接打上游。真正的网络请求只属于路由层。
@@ -1350,11 +1354,13 @@ async function runChecks() {
     assert(refreshRequest.indexOf('reload=0') !== -1, 'refresh helper has no non-forcing (reload=0) mode for the automatic refresh')
     assert(refreshRequest.indexOf('reloadUpstream') !== -1, 'refresh helper does not expose the upstream-reload switch')
     const navigateCalls = (toolbar.match(/\bnavigate\(/g) || []).length
-    assert(navigateCalls >= 1, 'toolbar no longer navigates on submit')
+    assert(navigateCalls === 0, 'toolbar still navigates on submit')
     evidence.scrollWiring = {
       toolbarReset: toolbarReset,
       pageReset: pageReset,
       navigateCalls: navigateCalls,
+      localSearchState: true,
+      localFilterState: true,
       clientFetchFiles: clientFiles.length,
       clientFetchHits: fetchHits,
       allowedClientFetch: path.relative(ROOT, streamFile),
@@ -1363,7 +1369,7 @@ async function runChecks() {
       refreshUsesRouter: true,
       refreshDirectFetch: false,
     }
-    return 'resetScroll:false x' + toolbarReset + ' in toolbar, x' + pageReset + ' in page, no resetScroll:true; filters are local state (no navigate); ' + navigateCalls + ' toolbar navigate() call (submit); periodic + manual page refresh use router.refresh(); client network is only /feed/routing?after= (data) and POST /feed/refresh (cache invalidation, no data)'
+    return 'no navigate/resetScroll: search text and filters are local state over the loaded payload; ' + navigateCalls + ' toolbar navigate() call; periodic + manual page refresh use router.refresh(); client network is only /feed/routing?after= (data) and POST /feed/refresh (cache invalidation, no data)'
   })
 
   // --- task-8 relay Bearer auth checks ------------------------------------
@@ -1938,18 +1944,23 @@ async function runChecks() {
     return '__FURIN_DATA__ on both pages; home path / with empty search; filtered payload carries q=open and renders 1 / 4'
   })
 
-  await check('C36', 'search is submit-only: typing does not navigate and no debounce remains', async () => {
+  await check('C36', 'search filters the loaded list locally: no navigation, no request and no debounce', async () => {
     const toolbar = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'dashboard-toolbar.tsx'))
+    const page = fileText(path.join(ROOT, 'src', 'features', 'dashboard', 'dashboard-page.tsx'))
     const code = toolbar.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '')
     assert(code.indexOf('setTimeout') === -1 && code.indexOf('window.setTimeout') === -1, 'setTimeout/debounce timer remains in the toolbar')
     assert(code.toLowerCase().indexOf('debounce') === -1, 'debounce logic remains in the toolbar')
-    assert(toolbar.indexOf('onChange={(event) => setQuery(event.target.value)}') !== -1, 'search onChange is not local-state-only')
+    // 输入直接喂给页面本地的搜索词：不发请求、不导航，清空即回到全量列表。
+    const localSearchWiring = 'onChange={(event) => props.onQueryChange(event.target.value)}'
+    assert(toolbar.indexOf(localSearchWiring) !== -1, 'search input is not wired to the local filter')
     const searchChange = toolbar.slice(
-      toolbar.indexOf('onChange={(event) => setQuery(event.target.value)}') - 120,
-      toolbar.indexOf('onChange={(event) => setQuery(event.target.value)}') + 120,
+      toolbar.indexOf(localSearchWiring) - 120,
+      toolbar.indexOf(localSearchWiring) + 120,
     )
     assert(searchChange.indexOf('navigate') === -1, 'search onChange still navigates per keystroke')
-    assert(toolbar.indexOf('commitSearch({ q: query.trim() })') !== -1, 'form submit does not call commitSearch with q')
+    assert(toolbar.indexOf('navigate') === -1, 'toolbar still navigates on search')
+    assert(page.indexOf('useState(search.q)') !== -1, 'page does not own the search text as local state')
+    assert(page.indexOf('applyDashboardFilters(dashboard.accounts, filters)') !== -1, 'page does not filter the loaded payload locally')
     const workbuddy = await fetchPage('/?q=WorkBuddy')
     assert(workbuddy.status === 200, '/?q=WorkBuddy expected 200, got ' + workbuddy.status)
     const count = filteredCountText(workbuddy.text)
@@ -1964,16 +1975,16 @@ async function runChecks() {
     const homeQuery = homeData.query || {}
     const homeQ = Object.prototype.hasOwnProperty.call(homeQuery, 'q') ? homeQuery.q : ''
     assert(homeQ === '', 'default page data carries a non-empty search: ' + JSON.stringify(homeQuery))
-    evidence.submitOnlySearch = {
+    evidence.localSearch = {
       setTimeoutAbsent: true,
       debounceAbsent: true,
       localStateOnChange: true,
-      submitCallsCommitSearch: true,
+      localFilterWiring: true,
       workbuddyCount: count,
       workbuddyQuery: workbuddyData.query,
       defaultQueryEmpty: true,
     }
-    return 'typing is local-state only (no navigate/timer/debounce); submit calls commitSearch; /?q=WorkBuddy -> "' + count + '" with q=WorkBuddy in __FURIN_DATA__; default search empty'
+    return 'typing filters the loaded list locally (no navigate/timer/debounce/request); /?q=WorkBuddy still renders the initial narrowed list from the URL (3 / 4) with q=WorkBuddy in __FURIN_DATA__; default search empty'
   })
 
   await check('C38', 'sandboxed-iframe CORS: preflight, document, /_client assets and /feed/routing', async () => {
