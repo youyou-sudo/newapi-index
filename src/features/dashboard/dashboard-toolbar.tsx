@@ -1,16 +1,15 @@
-import { useNavigate } from '@teyik0/furin/link'
 import { LayoutGrid, List, RefreshCw, Search } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
 import { Button } from '~/components/ui/button'
 import { Input } from '~/components/ui/input'
-import { toSearch } from '~/lib/balance/search'
 import type { DashboardSearch } from '~/lib/balance/search'
 import { cn } from '~/lib/utils'
 import { STATUS_OPTIONS } from './labels'
 import { LazySortSelect } from './sort-select'
 
 interface DashboardToolbarProps {
-  search: DashboardSearch
+  /** 本地搜索词：输入即筛，不发请求（见 dashboard-page.tsx）。 */
+  query: string
+  onQueryChange: (query: string) => void
   /** 展示筛选：本地状态，切换时不发请求（见 dashboard-page.tsx）。 */
   status: DashboardSearch['status']
   sort: DashboardSearch['sort']
@@ -145,29 +144,6 @@ function RefreshButton(props: RefreshButtonProps) {
 }
 
 export function DashboardToolbar(props: DashboardToolbarProps) {
-  const navigate = useNavigate()
-  const [query, setQuery] = useState(props.search.q)
-  const inputFocused = useRef(false)
-
-  // External URL changes (back/forward, empty-state reset) win only while the
-  // user is not actively typing; the submit handler owns the input otherwise.
-  useEffect(() => {
-    if (inputFocused.current) return
-    setQuery(props.search.q)
-  }, [props.search.q])
-
-  // 只写 URL 状态里的搜索词：非默认字段由 toSearch() 保留，默认值不落进地址栏
-  // （避免出现 ?q= 这种空参数）。replace + resetScroll:false 让搜索像本地更新一样
-  // 发生：不新增历史记录，也不把页面滚回顶部。
-  const commitSearch = (patch: Partial<DashboardSearch>) => {
-    void navigate({
-      to: '/',
-      search: toSearch({ ...props.search, ...patch }),
-      replace: true,
-      resetScroll: false,
-    })
-  }
-
   return (
     <section aria-label="筛选账户">
       <div className="border-border/70 flex flex-col gap-3 border-b p-3 sm:p-4">
@@ -179,13 +155,13 @@ export function DashboardToolbar(props: DashboardToolbarProps) {
             data-server-search=""
             className="w-full lg:max-w-sm"
             onSubmit={(event) => {
+              // 有 JS 时列表已经随输入筛好，提交只是禁用 JS 时的 GET 回退。
               event.preventDefault()
-              commitSearch({ q: query.trim() })
             }}
           >
-            <input type="hidden" name="status" value={props.search.status} />
-            <input type="hidden" name="sort" value={props.search.sort} />
-            <input type="hidden" name="view" value={props.search.view} />
+            <input type="hidden" name="status" value={props.status} />
+            <input type="hidden" name="sort" value={props.sort} />
+            <input type="hidden" name="view" value={props.view} />
             <label htmlFor="dashboard-search" className="sr-only">
               搜索账户
             </label>
@@ -198,20 +174,14 @@ export function DashboardToolbar(props: DashboardToolbarProps) {
                 id="dashboard-search"
                 name="q"
                 type="search"
-                value={query}
+                value={props.query}
                 maxLength={64}
                 autoComplete="off"
                 spellCheck={false}
                 enterKeyHint="search"
                 placeholder="搜索账户、提供方或套餐"
                 className="h-9 pr-16 pl-8"
-                onFocus={() => {
-                  inputFocused.current = true
-                }}
-                onBlur={() => {
-                  inputFocused.current = false
-                }}
-                onChange={(event) => setQuery(event.target.value)}
+                onChange={(event) => props.onQueryChange(event.target.value)}
               />
               <button
                 type="submit"

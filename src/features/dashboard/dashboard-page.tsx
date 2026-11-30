@@ -1,11 +1,10 @@
-import { useNavigate } from '@teyik0/furin/link'
 import { RefreshCw } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '~/components/ui/button'
 import { EmptyState } from '~/components/ui/empty-state'
 import { RoutingSection } from '~/features/routing/routing-section'
 import { applyDashboardFilters } from '~/lib/balance/derive'
-import { DEFAULT_SEARCH, toSearch } from '~/lib/balance/search'
+import { DEFAULT_SEARCH } from '~/lib/balance/search'
 import type { DashboardSearch } from '~/lib/balance/search'
 import type { DashboardPayload } from '~/lib/balance/types'
 import type { RoutingFeed } from '~/lib/routing/types'
@@ -45,52 +44,47 @@ function describeEmptyResult(search: DashboardSearch): string {
 /**
  * 账户列表的主体。
  *
- * 数据流是纯 props：loader 按 `q` 取一次数据，status/sort/view 是**浏览器本地
- * 状态**，由 `applyDashboardFilters()` 套在同一份 payload 上——所以切换筛选不会
- * 产生任何请求，直接复用“全部”的那一份数据。只有搜索词（`q`）会走路由导航，
- * 因为它是服务端的数据过滤。
+ * 数据流是纯 props：loader 一次取回全部账户，搜索词（q）、状态、排序、视图全是
+ * **浏览器本地状态**，由 `applyDashboardFilters()` 套在同一份 payload 上——输入
+ * 搜索词或切换筛选都不会产生任何请求，清空搜索就立刻回到完整列表。
  *
- * URL 里的 status/sort/view 仍然被解析（旧链接、无 JS 的表单提交、前进后退），
- * 但用户在本页点击筛选时只改本地状态、不写回 URL，避免一次点击就触发一次
- * 该 URL 的 ISR 数据请求。
+ * URL 里的 q/status/sort/view 只是初值（分享链接、前进后退、禁用 JS 的表单提交），
+ * 用户在本页操作时只改本地状态、不写回 URL，避免一次输入就触发一次该 URL 的 ISR
+ * 数据请求。
  */
 export function DashboardPage(props: DashboardPageProps) {
   const { dashboard, search } = props
-  const navigate = useNavigate()
 
   // 长驻 iframe 标签页不会自己重新请求：页面是 ISR 缓存，只有主动 refresh 才能
   // 看到新数据。每 60 秒自动更新一轮；工具栏「刷新」按钮也算一次更新（强制重读
-  // 上游 + 把节奏从头算起）。refresh 是原地重载，筛选/滚动/本地搜索输入都由路由
-  // 契约保留。
+  // 上游 + 把节奏从头算起）。refresh 是原地重载，筛选/滚动/本地搜索输入都由组件
+  // 状态保留。
   const refresh = useDashboardRefresh()
 
-  // 展示筛选的本地状态。URL 只是初值：外部导航（前进后退、分享链接、无 JS 的
-  // 表单提交）会把它同步进来，用户点击筛选则只更新这里。
+  // 展示筛选与搜索词的本地状态。URL 只是初值：外部导航（前进后退、分享链接、
+  // 无 JS 的表单提交）会把它同步进来，用户在本页操作则只更新这里。
+  const [query, setQuery] = useState(search.q)
   const [status, setStatus] = useState<DashboardSearch['status']>(search.status)
   const [sort, setSort] = useState<DashboardSearch['sort']>(search.sort)
   const [view, setView] = useState<DashboardSearch['view']>(search.view)
 
   useEffect(() => {
+    setQuery(search.q)
     setStatus(search.status)
     setSort(search.sort)
     setView(search.view)
-  }, [search.status, search.sort, search.view])
+  }, [search.q, search.status, search.sort, search.view])
 
   const filters = useMemo<DashboardSearch>(
-    () => ({ q: search.q, status, sort, view }),
-    [search.q, status, sort, view],
+    () => ({ q: query, status, sort, view }),
+    [query, status, sort, view],
   )
 
   // The staggered fade-in is interaction-only: first paint and hydration stay
   // still (hero copy already owns the entry animation), then every filter
   // switch replays it. The signature is compared by value because the router
   // may hand us a fresh object reference for unchanged state.
-  const searchSignature = JSON.stringify([
-    search.q,
-    status,
-    sort,
-    view,
-  ])
+  const searchSignature = JSON.stringify([query, status, sort, view])
   const hydrated = useRef(false)
   const previousSearch = useRef(searchSignature)
   const [reveal, setReveal] = useState(false)
@@ -104,8 +98,8 @@ export function DashboardPage(props: DashboardPageProps) {
     if (!reveal) setReveal(true)
   }
 
-  // Status and sorting are derived from the data the loader already returned;
-  // they are plain string operations, never a new request.
+  // Search, status and sorting are derived from the data the loader already
+  // returned; they are plain string operations, never a new request.
   const accounts = useMemo(
     () => applyDashboardFilters(dashboard.accounts, filters),
     [dashboard.accounts, filters],
@@ -128,19 +122,12 @@ export function DashboardPage(props: DashboardPageProps) {
 
   const isGrid = view === 'grid'
 
-  // 清除筛选：先把展示筛选复位（纯本地，不发请求）；只有确实带了搜索词时才
-  // 需要一次路由导航把 `q` 从 URL 里去掉。
+  // 清除筛选：全部是本地状态（列表本来就有全量数据），不发请求也不改 URL。
   const resetFilters = () => {
+    setQuery(DEFAULT_SEARCH.q)
     setStatus(DEFAULT_SEARCH.status)
     setSort(DEFAULT_SEARCH.sort)
     setView(DEFAULT_SEARCH.view)
-    if (!search.q) return
-    void navigate({
-      to: '/',
-      search: toSearch(DEFAULT_SEARCH),
-      replace: true,
-      resetScroll: false,
-    })
   }
 
   return (
@@ -180,7 +167,8 @@ export function DashboardPage(props: DashboardPageProps) {
       <section aria-labelledby="accounts-heading">
         <div className="bg-card ring-foreground/10 overflow-hidden rounded-2xl text-sm ring-1">
           <DashboardToolbar
-            search={search}
+            query={query}
+            onQueryChange={setQuery}
             status={status}
             sort={sort}
             view={view}
@@ -265,3 +253,5 @@ export function DashboardPage(props: DashboardPageProps) {
     </div>
   )
 }
+
+// I have nothing but my burger and I want nothing more
