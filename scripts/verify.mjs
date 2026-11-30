@@ -1311,9 +1311,13 @@ async function runChecks() {
     // 长驻 iframe 靠 furin 的原地 refresh 跟上新数据：重跑 loader、不新增历史、
     // 不重置滚动，也绝不直接打上游。真正的网络请求只属于路由层。
     // 刷新钩子与页面同一个路由文件，按区块截取后再断言（口径与拆分前一致）。
-    const refreshHookText = sectionOf(routePageSource(), 'export function useDashboardRefresh', 'export function secondsBetween')
+    const refreshHookFile = path.join(ROOT, 'src', 'pages', 'page.tsx')
+    const refreshHookText = sectionOf(fileText(refreshHookFile), '// === Mutations ===', 'export function secondsBetween')
     assert(refreshHookText.length > 0, 'src/pages/page.tsx is missing useDashboardRefresh (60s in-place refresh)')
-    assert(refreshHookText.indexOf('router.refresh()') !== -1, 'dashboard refresh hook does not call router.refresh()')
+    assert(
+      /router(?:Ref\.current)?\.refresh\(\)/.test(refreshHookText),
+      'dashboard refresh hook does not call router.refresh()',
+    )
     assert(refreshHookText.indexOf('fetch(') === -1, 'dashboard refresh hook must not fetch upstream directly')
     // 节奏是 60 秒一轮（和 ISR 的 revalidate 对齐），不是“越快越好”。
     assert(
@@ -1380,7 +1384,7 @@ async function runChecks() {
       clientFetchHits: fetchHits,
       allowedClientFetch: path.relative(ROOT, streamFile),
       allowedClientMutation: path.relative(ROOT, refreshRequestFile),
-      refreshHook: path.relative(ROOT, refreshHook),
+      refreshHook: path.relative(ROOT, refreshHookFile),
       refreshUsesRouter: true,
       refreshDirectFetch: false,
     }
