@@ -12,7 +12,7 @@ import type {
   SourceInfo,
   WindowView,
 } from '~/lib/balance/types'
-import type { DashboardQuery, DashboardSearch } from '~/lib/balance/schema'
+import type { DashboardSearch } from '~/lib/balance/schema'
 
 export interface BalanceSnapshot {
   accounts: Array<BalanceAccount>
@@ -321,9 +321,9 @@ export function sortAccounts(
 }
 
 /**
- * Presentation filters for one render. The server only narrows by the text
- * query, so everything else is a pure function of the payload plus the URL
- * search state: toggling status/sort/view never refetches.
+ * Presentation filters for one render. The payload always carries every
+ * account, so the text query, status and sort are all applied here: typing a
+ * search term or toggling a filter never refetches.
  */
 export function applyDashboardFilters(
   accounts: Array<AccountView>,
@@ -334,12 +334,15 @@ export function applyDashboardFilters(
 }
 
 /**
- * Builds the payload for one server request. Only `q` reaches the server;
- * status, sort and view are applied by the browser.
+ * Builds the payload for one server request.
+ *
+ * 列表永远包含数据源返回的全部账户：搜索词在浏览器里由
+ * `applyDashboardFilters()` 过滤，输入时不请求、也不换一份 payload，清空搜索就
+ * 能立刻回到完整列表。URL 里的 `q` 只是首屏初值（分享链接与禁用 JS 的 GET
+ * 提交也照此渲染）。
  */
 export function buildDashboard(
   snapshot: BalanceSnapshot,
-  query: DashboardQuery,
   nowMs: number,
   options: RevealOptions = {},
 ): DashboardPayload {
@@ -349,7 +352,7 @@ export function buildDashboard(
     generatedAt: new Date(nowMs).toISOString(),
     source: snapshot.source,
     summary: summarize(all),
-    accounts: searchAccounts(all, query.q),
+    accounts: all,
     totalAccounts: all.length,
   }
 }

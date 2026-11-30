@@ -14,8 +14,9 @@ import { loadRoutingSeed } from '~/server/routing.server'
  *   query）缓存 60 秒，CDN 与进程内缓存语义一致；SSR 的 no-store 拿不到缓存头。
  * - query schema 只做“这是不是字符串”的把关：长度、枚举、非法值回落全部交给
  *   `parseDashboardSearch()`，服务端 / 浏览器 / 测试只有一套归一化规则。
- * - loader 只把 `q` 带进数据（status/sort/view 是浏览器端的展示筛选）；路由轨迹
- *   用 800ms 预算的种子，超时就先渲染骨架，浏览器轮询会补上。
+ * - loader 一次取回全部账户；搜索和筛选都在浏览器里做，URL 的 `q` 只是首屏初值
+ *   （分享链接 / 禁用 JS 的 GET 提交也照此渲染）。路由轨迹用 800ms 预算的种子，
+ *   超时就先渲染骨架，浏览器轮询会补上。
  */
 export const route = defineRoute('/')
   .config({
@@ -28,8 +29,7 @@ export const route = defineRoute('/')
       view: t.Optional(t.String()),
     }),
   })
-  .loader(async ({ query }) => {
-    const search = parseDashboardSearch({ ...query })
+  .loader(async () => {
     const [snapshot, routing] = await Promise.all([
       loadBalanceSnapshot(),
       loadRoutingSeed(800),
@@ -37,7 +37,6 @@ export const route = defineRoute('/')
     const now = Date.now()
     const dashboard = buildDashboard(
       snapshot,
-      { q: search.q },
       now,
       // 本机调试时账户身份未打码（snapshot.source.revealed），页面照实显示；
       // 生产构建里这里恒为 false，server 端已经把身份抹成 ***。

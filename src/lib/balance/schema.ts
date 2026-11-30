@@ -28,9 +28,8 @@ const queryTextSchema = z.catch(
 )
 
 /**
- * Server function input. Only the free-text query needs the server: status,
- * sort and view are presentation state applied in the browser and must never
- * trigger a new request.
+ * URL 查询文本的校验规则。列表过滤已经全部在浏览器里做，服务端只用它来保证
+ * 与 `parseQueryText`（`./search`）对同一个 `q` 有相同口径（parity 测试）。
  */
 export const dashboardQuerySchema = z.object({
   q: queryTextSchema,
@@ -40,7 +39,7 @@ export const dashboardQuerySchema = z.object({
 // component code (and the route validator) never has to import this file.
 // Re-exported here to keep the existing `~/lib/balance/schema` type imports
 // working.
-export type { DashboardQuery, DashboardSearch } from './search'
+export type { DashboardSearch } from './search'
 
 export const balanceWindowSchema = z.catchall(
   z.object({

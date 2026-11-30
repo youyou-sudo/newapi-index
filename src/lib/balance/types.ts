@@ -113,8 +113,8 @@ export interface DashboardPayload {
   generatedAt: string
   source: SourceInfo
   summary: DashboardSummary
-  /** Accounts matching the server-side text query, in data-source order. */
+  /** Every account the data source returned; the browser applies the text query. */
   accounts: Array<AccountView>
-  /** Every account the data source returned, before the text query. */
+  /** Total account count, before the browser-side text query. */
   totalAccounts: number
 }
