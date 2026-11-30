@@ -12,7 +12,11 @@ interface AccountRowProps {
 /** Compact list variant for scanning many accounts at once. */
 export function AccountRow(props: AccountRowProps) {
   const account = props.account
-  const hasMeta = Boolean(account.balance ?? account.until ?? account.renew)
+  const hasMeta = Boolean(
+    (account.balance !== null && !account.balanceOnly) ||
+      account.until ||
+      account.renew,
+  )
 
   return (
     <div
@@ -32,7 +36,7 @@ export function AccountRow(props: AccountRowProps) {
         </div>
 
         <div className="border-border/70 min-w-0 flex-1 lg:border-l lg:pl-6">
-          <AccountWindows windows={account.windows} compact />
+          <AccountWindows account={account} compact />
         </div>
       </div>
     </div>

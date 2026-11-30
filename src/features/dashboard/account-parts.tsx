@@ -86,7 +86,8 @@ interface AccountBalanceMetaProps {
 /** Balance / valid-until / renewal metadata, only when the API reports it. */
 export function AccountBalanceMeta(props: AccountBalanceMetaProps) {
   const entries = [
-    props.account.balance
+    // 只有余额的账户把余额显示在窗口位置（见 AccountWindows），这里不重复。
+    props.account.balance && !props.account.balanceOnly
       ? { label: '余额', value: props.account.balance }
       : null,
     props.account.until

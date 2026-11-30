@@ -7,7 +7,8 @@ export interface BalanceWindow {
   name: string
   /**
    * 已用百分比（0–100），不是绝对用量。多数来源只给这个数，绝对用量在 `amount`；
-   * 少数来源会反过来给绝对数，`toWindowView()` 会按 `limit` 反推。
+   * 少数来源会反过来给绝对数（OpenKodo 的美元/请求窗口），`display` 优先，
+   * 所以两种口径都以它为准，没有 `display` 时才按百分比理解。
    */
   used?: number
   display?: string
@@ -20,6 +21,17 @@ export interface BalanceWindow {
   resetsAt?: string
   /** true 表示 `display` 是“剩余量 / 总量”的口径（例如“剩 193 / 193 theos”）。 */
   text?: boolean
+  /** 额度本身没有上限（上游的 unlimited）：没有比例可画。 */
+  unlimited?: boolean
+  /**
+   * 钱包余额（上游的 balance）：只有“还剩多少”、没有总量，所以 used 不是
+   * 已用比例，进度条也没有意义；单位在 unit。
+   */
+  balance?: number
+  /** 本期已花掉的钱包余额（上游的 spent）。 */
+  spent?: number
+  /** spent 的起算时间。 */
+  spentSince?: string
 }
 
 export interface BalanceAccount {
@@ -76,6 +88,17 @@ export interface WindowView {
    */
   resetKind: 'reset' | 'expires' | null
   resetInSeconds: number | null
+  /**
+   * 这个窗口能画什么。share 有“已用 / 总量”和进度条；balance 是钱包余额，
+   * 只显示剩多少；text 只有上游给的一行字；unlimited 没有上限。与上游额度
+   * 卡片的 quotaNoShare 一致：余额、纯文字、没有 used 的窗口都不画进度条。
+   */
+  mode: 'share' | 'balance' | 'text' | 'unlimited'
+  /** 钱包余额（mode 为 balance 时）。 */
+  balance: number | null
+  /** 本期已花掉的钱包余额（有就显示）。 */
+  spent: number | null
+  spentSince: string | null
 }
 
 export interface AccountView {
@@ -94,6 +117,11 @@ export interface AccountView {
   renew: string | null
   readAt: string | null
   windows: Array<WindowView>
+  /**
+   * 没有额度窗口、只有一条账户级余额（上游的 kind: balance 卡片，例如
+   * 中转站 OpenKodo）：余额就是这张卡的主读数，不能显示“暂无额度窗口”。
+   */
+  balanceOnly: boolean
   usagePercent: number | null
   remainingPercent: number | null
   nextResetAt: string | null

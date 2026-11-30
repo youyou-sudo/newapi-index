@@ -51,6 +51,19 @@ function trimZeros(value: number, digits: number): string {
 }
 
 /**
+ * 货币符号写在数字前面（$1.33 / $100），其余单位跟在数字后面
+ * （0 / 350 credits）。中转站的钱包/额度窗口用美元计价，丢了符号就只剩
+ * 一串没有含义的数字。
+ */
+const CURRENCY_SYMBOLS = new Set(['$', '¥', '€', '£', '₩', '₹', 'US$'])
+
+export function formatQuotaAmount(value: number, unit: string | null): string {
+  const number = formatQuotaNumber(value)
+  if (!unit) return number
+  return CURRENCY_SYMBOLS.has(unit) ? `${unit}${number}` : `${number} ${unit}`
+}
+
+/**
  * One canonical "used / limit unit" line for a quota window. The upstream
  * `display` strings are inconsistent (some carry units, some don't; some count
  * the remaining amount instead of the used one), so the card rebuilds the line
@@ -65,8 +78,11 @@ export function formatQuotaPair(
   if (used === null || limit === null || !Number.isFinite(used) || !Number.isFinite(limit)) {
     return null
   }
-  const suffix = unit ? ` ${unit}` : ''
-  return `${formatQuotaNumber(used)} / ${formatQuotaNumber(limit)}${suffix}`
+  if (!unit) return `${formatQuotaNumber(used)} / ${formatQuotaNumber(limit)}`
+  if (CURRENCY_SYMBOLS.has(unit)) {
+    return `${formatQuotaAmount(used, unit)} / ${formatQuotaAmount(limit, unit)}`
+  }
+  return `${formatQuotaNumber(used)} / ${formatQuotaNumber(limit)} ${unit}`
 }
 
 export function formatDuration(totalSeconds: number | null | undefined): string {
@@ -123,6 +139,16 @@ export function parseDisplayNumbers(display: string | undefined): [number, numbe
   const second = parse(matches[1] ?? '')
   if (!Number.isFinite(first) || !Number.isFinite(second) || second <= 0) return null
   return [first, second]
+}
+
+/**
+ * display 里写在数字前的货币单位（"$0.73 / $25.00" 的 $、¥、US$）。上游的
+ * 额度窗口没有 unit 字段时，符号是唯一的货币来源。
+ */
+export function currencySymbolOf(display: string | undefined): string | null {
+  if (!display) return null
+  const match = /(?:^|[\s/])(US\$|[$¥€£₩₹])\s*-?\d/.exec(display)
+  return match?.[1] ?? null
 }
 
 /**

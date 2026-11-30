@@ -39,6 +39,8 @@ describe('quota window labels', () => {
     expect(windowLabel('daily')).toBe('每日')
     expect(windowLabel('5 hours')).toBe('5 小时窗口')
     expect(windowLabel('7 days')).toBe('7 天窗口')
+    // OpenKodo 的月额度叫 "Month"，不是 "monthly"。
+    expect(windowLabel('Month')).toBe('每月')
     // 上游大小写不统一（Credits / credits / CREDITS）。
     expect(windowLabel('Credits')).toBe('积分')
     expect(windowLabel('EXTRA CREDITS')).toBe('额外积分')

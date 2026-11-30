@@ -30,7 +30,7 @@ export function AccountCard(props: AccountCardProps) {
 
       <CardContent className="flex flex-1 flex-col gap-3 px-4 pt-3.5 pb-4">
         {/* 所有额度窗口都要显示：被折叠掉的那一个往往正是剩余最多的 token 额度。 */}
-        <AccountWindows windows={account.windows} />
+        <AccountWindows account={account} />
         <AccountBalanceMeta account={account} />
       </CardContent>
     </div>

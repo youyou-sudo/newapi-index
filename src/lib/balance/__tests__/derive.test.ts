@@ -18,6 +18,7 @@ import {
   parseDisplayNumbers,
 } from '../format'
 import { relayAuthorizationHeader } from '../auth'
+import { balancesResponseSchema } from '../schema'
 import type { BalanceSnapshot } from '../derive'
 import type { BalanceAccount } from '../types'
 
@@ -326,6 +327,139 @@ describe('quota window normalisation', () => {
   it('never returns an empty display string', () => {
     expect(toWindowView({ name: 'mystery' }, NOW).display).toBe('未提供额度')
   })
+
+  it('keeps a currency window in dollars and reads "left of" as remaining', () => {
+    // OpenKodo 的 Go 计划：金额带 $、"Month" 写成 "$98.67 left of $100.00"。
+    // 丢了符号只剩 0.73 / 25 看不出是钱；把 left of 当已用会把 1.3% 画成 98.7%。
+    const fiveHours = toWindowView(
+      { name: '5 hours', used: 0.73, limit: 25, display: '$0.73 / $25.00' },
+      NOW,
+    )
+    expect(fiveHours.unit).toBe('$')
+    expect(fiveHours.display).toBe('$0.73 / $25')
+    expect(fiveHours.percent).toBeCloseTo(2.92, 2)
+    expect(fiveHours.remaining).toBeCloseTo(24.27, 2)
+
+    const month = toWindowView(
+      {
+        name: 'Month',
+        used: 1.3299999999999983,
+        limit: 100,
+        display: '$98.67 left of $100.00',
+      },
+      NOW,
+    )
+    expect(month.used).toBeCloseTo(1.33, 2)
+    expect(month.remaining).toBeCloseTo(98.67, 2)
+    expect(month.percent).toBeCloseTo(1.33, 2)
+    expect(month.display).toBe('$1.33 / $100')
+  })
+})
+
+describe('wallet and balance-only cards', () => {
+  it('reads a wallet window as a balance left, not as 0% used', () => {
+    // 上游的钱包窗口只有 balance（还剩多少），没有总量：按 used=0 画条会
+    // 让“还有 12.5 美元”看起来像“一点没用”。
+    const view = toWindowView(
+      {
+        name: 'Balance',
+        balance: 12.5,
+        unit: 'USD',
+        spent: 3.25,
+        spentSince: '2026-10-01T00:00:00Z',
+      },
+      NOW,
+    )
+    expect(view.mode).toBe('balance')
+    expect(view.display).toBe('剩 12.5 USD')
+    expect(view.percent).toBeNull()
+    expect(view.remaining).toBeNull()
+    expect(view.balance).toBe(12.5)
+    expect(view.spent).toBe(3.25)
+    expect(view.spentSince).toBe('2026-10-01T00:00:00Z')
+  })
+
+  it('keeps a zero wallet balance a reading rather than an empty window', () => {
+    const view = toWindowView(
+      { name: 'Balance', balance: 0, unit: 'credits' },
+      NOW,
+    )
+    expect(view.mode).toBe('balance')
+    expect(view.display).toBe('剩 0 credits')
+  })
+
+  it('shows an unlimited window without inventing a percentage', () => {
+    const view = toWindowView({ name: 'Credits', unlimited: true }, NOW)
+    expect(view.mode).toBe('unlimited')
+    expect(view.display).toBe('无限')
+    expect(view.percent).toBeNull()
+  })
+
+  it('keeps a text-only window as its text, with no bar', () => {
+    const view = toWindowView(
+      { name: 'Check-in', text: true, display: '今日已签到' },
+      NOW,
+    )
+    expect(view.mode).toBe('text')
+    expect(view.display).toBe('今日已签到')
+    expect(view.percent).toBeNull()
+  })
+
+  it('still reads a display pair as a share window', () => {
+    const view = toWindowView({ name: 'Credits', display: '0 / 350' }, NOW)
+    expect(view.mode).toBe('share')
+    expect(view.percent).toBe(0)
+  })
+
+  it('marks a relay card with a balance and no windows as balance-only', () => {
+    // OpenKodo 这类中转站只有一条 key 余额，没有额度窗口：余额是主读数，
+    // 卡片不该显示“暂未返回额度窗口”。
+    const account: BalanceAccount = {
+      provider: 'openkodo',
+      name: 'OpenKodo',
+      kind: 'balance',
+      user: 'sk-relay-123',
+      windows: [],
+      balance: '$12.34',
+      readAt: '2026-10-23T04:52:59Z',
+    }
+    const view = toAccountView(account, NOW)
+    expect(view.balanceOnly).toBe(true)
+    expect(view.balance).toBe('$12.34')
+    expect(view.kind).toBe('balance')
+    expect(view.windows).toHaveLength(0)
+    expect(view.usagePercent).toBeNull()
+    expect(view.user).toMatch(/^\*+$/)
+  })
+
+  it('does not call a card with windows balance-only', () => {
+    expect(toAccountView(accounts[2]!, NOW).balanceOnly).toBe(false)
+  })
+})
+
+describe('balance payload schema', () => {
+  it('tolerates a null windows list and keeps wallet fields', () => {
+    // Go 的卡片里 windows 没有 omitempty，旧卡片的窗口列表可能是 null；
+    // 一个字段为 null 不该让整份响应退回 fixture。
+    const parsed = balancesResponseSchema.parse({
+      data: [
+        {
+          provider: 'openkodo',
+          name: 'OpenKodo',
+          kind: 'balance',
+          balance: '$12.34',
+          windows: null,
+        },
+        {
+          provider: 'wallet',
+          name: 'Wallet',
+          windows: [{ name: 'Balance', balance: 5, unit: 'USD' }],
+        },
+      ],
+    })
+    expect(parsed.data[0]?.windows).toEqual([])
+    expect(parsed.data[1]?.windows[0]?.balance).toBe(5)
+  })
 })
 
 describe('quota number formatting', () => {
@@ -348,6 +482,11 @@ describe('quota number formatting', () => {
     )
     expect(formatQuotaPair(null, 50_000, 'credits')).toBeNull()
     expect(formatQuotaPair(1, null, 'credits')).toBeNull()
+  })
+
+  it('puts a currency symbol before each amount', () => {
+    expect(formatQuotaPair(0.73, 25, '$')).toBe('$0.73 / $25')
+    expect(formatQuotaPair(1.33, 100, '$')).toBe('$1.33 / $100')
   })
 
   it('rounds percentages to one decimal so cards stay comparable', () => {
