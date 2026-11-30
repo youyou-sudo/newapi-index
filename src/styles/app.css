@@ -155,6 +155,20 @@
   }
 
   /*
+   * 常驻滚动条槽位：内容高度跨过视口高度那一刻（筛选后卡片变少、搜索结果变多），
+   * 竖滚动条整条出现/消失，视口宽度就差 15px；`position: fixed` 层和渐变里的
+   * 百分比都以这个宽度为基准，于是整页横向挪 7.5px——背景光晕（body::before）
+   * 看起来就在“跑位”。stable 让槽位始终占住，视口宽度恒定，光晕几何与页面布局
+   * 都不再随内容长度变化。
+   *
+   * 与上面 html 的 overflow-x 是一对：滚动条由 html 持有，槽位才留得住。
+   * 下面 selector 的 0 补偿依赖的“滚动条始终保留”，也由本规则兜住。
+   */
+  html {
+    scrollbar-gutter: stable;
+  }
+
+  /*
    * 排序下拉（Radix Select）打开时，其 react-remove-scroll 会给 body 注入
    * margin-right = 滚动条宽度（这里 15px），用来抵消它“移除”的页面滚动条。
    * 但上面同时给 html 设了 overflow-x，视口滚动条由 html 持有、body 的
@@ -180,16 +194,48 @@
    */
 
   body {
-    @apply bg-background text-foreground font-sans antialiased;
+    @apply text-foreground font-sans antialiased;
+  }
+
+  /*
+   * 背景光晕画在独立的 position: fixed 层上，而不是 body 的 background-image。
+   *
+   * 渐变里的百分比按「背景定位区域」解析，而 body 的高度不是视口高度，是内容
+   * 高度（随卡片数量、筛选/搜索结果伸缩）。原来的 `ellipse 80% 55%` /
+   * `at 50% -10%` 因此跟着内容一起重算：列表一变长或变短，椭圆的半径与圆心
+   * 就整体位移、缩放，看起来就是「滚动长度一变，背景的模糊颜色跑位」。
+   *
+   * fixed 层的定位区域恒等于视口，光晕几何与内容高度彻底脱钩（也不再随滚动
+   * 离开视口）。剩下的唯一输入是视口宽度，而它由上面 html 的
+   * `scrollbar-gutter: stable` 钉死：滚动条槽位常驻，列表长短不再改变宽度，
+   * 圆心与半径因此完全不随内容变化。z-index: -1 让它落在所有内容之下；页面底色
+   * 继续由 :root 的 background-color 铺满整个画布，所以 body 不再需要
+   * bg-background —— 否则那块不透明白底会把这一层整个盖住。
+   */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    /*
+     * 淡度写在层的透明度上，不用 color-mix：Tailwind 给 `color-mix` 生成的兜底是
+     * **不透明**的 `var(--primary)` / `var(--chart-3)`（`@supports` 覆盖块是嵌套写法），
+     * 于是「有 oklch、但没有 CSS 嵌套 / color-mix」的内核（老 Chromium webview、
+     * Safari 16.2–16.4）会整段掉进兜底，光晕从淡淡一层变成一整片厚蓝。opacity
+     * 在所有内核里表现一致，而且两种渐变各自按 14% 叠加会明显更厚，统一压到
+     * 一个层透明度刚好就是「淡淡一层」。
+     */
+    opacity: 0.14;
     background-image:
       radial-gradient(
         ellipse 80% 55% at 50% -10%,
-        color-mix(in oklch, var(--primary) 14%, transparent),
+        var(--primary),
         transparent 70%
       ),
       radial-gradient(
         ellipse 60% 40% at 85% 0%,
-        color-mix(in oklch, var(--chart-3) 12%, transparent),
+        var(--chart-3),
         transparent 70%
       );
     background-repeat: no-repeat;
