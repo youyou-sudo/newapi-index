@@ -1298,7 +1298,7 @@ async function runChecks() {
     assert(toolbar.indexOf('resetScroll: true') === -1, 'a resetScroll:true navigation remains in the toolbar')
     assert(page.indexOf('resetScroll: true') === -1, 'a resetScroll:true navigation remains in the page')
     // 搜索词与筛选（status/sort/view）必须是本地状态：工具栏把变化交给
-    // onQueryChange / onFilterChange，由 dashboard-page.tsx 的 useState 承接，
+    // onQueryChange / onFilterChange，由 page.tsx 的 DashboardPage 用 useState 承接，
     // 不产生任何 URL 导航/数据请求。
     assert(toolbar.indexOf('onQueryChange') !== -1, 'toolbar no longer reports the search text locally')
     assert(toolbar.indexOf('onFilterChange') !== -1, 'toolbar no longer reports filter changes locally')
@@ -1529,7 +1529,7 @@ async function runChecks() {
   await check('C40', 'expired balance cache is awaited on ISR regeneration (miss, not stale) and refreshes in place', async () => {
     assert(!(await portListening(REFRESH_PORT, 500)), 'port ' + REFRESH_PORT + ' is already in use for the refresh probe')
     const basePayload = JSON.parse(fileText(path.join(ROOT, 'src', 'server', 'fixtures', 'balances.json')))
-    // data[3] 是 Open Design：fixture 里唯一带 balance 的账户，account-parts.tsx 会
+    // data[3] 是 Open Design：fixture 里唯一带 balance 的账户，AccountBalanceMeta 会
     // 渲染它；/?q=open 又只会保留这一条，所以 marker 只会出现在该账户上。
     assert(basePayload.data[3] && basePayload.data[3].provider === 'opendesign', 'fixture data[3] is not the Open Design account')
     const issued = []
