@@ -23,11 +23,6 @@ export interface DashboardSearch {
   view: DashboardView
 }
 
-/** Server function input: only the free-text query reaches the server. */
-export interface DashboardQuery {
-  q: string
-}
-
 /** Mirrors `z.maxLength(64)` applied after `z.trim()` in the server schema. */
 const MAX_QUERY_LENGTH = 64
 

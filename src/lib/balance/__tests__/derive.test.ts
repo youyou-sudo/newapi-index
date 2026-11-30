@@ -210,6 +210,14 @@ describe('account derivation', () => {
       view: 'grid',
     })
     expect(filtered.map((account) => account.name)).toEqual(['WorkBuddy'])
+    // 搜索也在本地：输入 q 只会缩小这一份数组，不会换 payload 或发请求。
+    const searched = applyDashboardFilters(views, {
+      q: 'open',
+      status: 'all',
+      sort: 'name',
+      view: 'list',
+    })
+    expect(searched.map((account) => account.name)).toEqual(['Open Design'])
     // Presentation toggles return new arrays and never mutate the payload.
     expect(views).toHaveLength(3)
   })
@@ -490,21 +498,18 @@ describe('quota number formatting', () => {
 })
 
 describe('payload builders', () => {
-  it('builds a dashboard summary from the full snapshot', () => {
-    const payload = buildDashboard(snapshot, { q: '' }, NOW)
+  it('builds a dashboard payload with every account for local search', () => {
+    const payload = buildDashboard(snapshot, NOW)
     expect(payload.summary.accountCount).toBe(3)
     expect(payload.summary.providerCount).toBe(3)
     expect(payload.summary.errorCount).toBe(1)
     expect(payload.summary.windowCount).toBe(3)
-    expect(payload.accounts).toHaveLength(3)
-    expect(payload.totalAccounts).toBe(3)
-
-    // The server payload only narrows by the text query.
-    const searched = buildDashboard(snapshot, { q: 'open' }, NOW)
-    expect(searched.accounts.map((account) => account.name)).toEqual([
+    // 列表始终是全量账户：搜索在浏览器里做，清空搜索就能回到完整列表。
+    expect(payload.accounts.map((account) => account.name)).toEqual([
+      'WorkBuddy',
+      'WorkBuddy AI',
       'Open Design',
     ])
-    expect(searched.totalAccounts).toBe(3)
-    expect(searched.summary.accountCount).toBe(3)
+    expect(payload.totalAccounts).toBe(3)
   })
 })
