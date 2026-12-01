@@ -265,17 +265,18 @@ bun run verify        # bun scripts/verify.mjs：需先 build，再起 127.0.0.1
 ## CI/CD 与容器部署
 
 `.github/workflows/build-deploy.yml` 的流水线是：
-`typecheck → 测试 → 构建 → 单文件编译 → 验收矩阵 → 构建镜像并推送 GHCR → 触发 Dokploy Webhook 部署`。镜像里的服务端是
-`furin build --target bun --compile embed` 产出的单文件可执行程序（客户端与 public 资源内嵌），运行在
+`构建 + 类型检查 → 验收矩阵（内含单测）→ 构建镜像（含单文件编译）并推送 GHCR → 触发 Dokploy Webhook 部署`。
+门禁只做一次生产构建：`bun run build` 已包含 `tsc --noEmit`，`bun run verify` 内部会跑 `bun run test`，单文件编译也只在镜像构建阶段做一次。
+镜像里的服务端是 `furin build --target bun --compile embed` 产出的单文件可执行程序（客户端与 public 资源内嵌），运行在
 `cgr.dev/chainguard/glibc-dynamic` 上。本仓库只有一个应用，因此去掉了 matrix 与 `apps/**` 路径过滤，并补上了 PR 质量门禁与容器冒烟。
 
 ### 触发与任务
 
-| 触发 | quality（typecheck + test + build + binary + verify） | image | deploy |
-| --- | --- | --- | --- |
-| Pull request | ✅ | ✅ 本地构建 + 容器冒烟，不推送 | — |
-| push `main` | ✅ | ✅ 推送到 GHCR（仅代码相关路径变化时） | ✅ |
-| `workflow_dispatch` | ✅ | ✅ | 可选，由 `deploy` 输入控制 |
+| 触发 | quality（build + verify） | image（构建/推送 + 容器冒烟 + 部署） |
+| --- | --- | --- |
+| Pull request | ✅ | ✅ 本地构建 + 容器冒烟，不推送、不部署 |
+| push `main` | ✅ | ✅ 推送到 GHCR，成功后触发 Dokploy 部署（仅代码相关路径变化时） |
+| `workflow_dispatch` | ✅ | ✅ 推送并可选部署，由 `deploy` 输入控制 |
 
 镜像名为 `ghcr.io/<owner>/<repo>`，标签：
 
@@ -283,7 +284,7 @@ bun run verify        # bun scripts/verify.mjs：需先 build，再起 127.0.0.1
 - `:<短 SHA>`
 - `:latest`
 
-`changes` 任务用 `dorny/paths-filter` 只看代码相关路径（`src/**`、`public/**`、`scripts/**`、`package.json`、`bun.lock`、`tsconfig.json`、`bunfig.toml`、`furin.config.ts`、`furin-env.d.ts`、`vitest.config.ts`、`Dockerfile`、`.dockerignore` 与 workflow 自身），纯文档提交只跑质量门禁。
+`on.push.paths` 直接过滤代码相关路径（`src/**`、`public/**`、`scripts/**`、`package.json`、`bun.lock`、`tsconfig.json`、`bunfig.toml`、`furin.config.ts`、`furin-env.d.ts`、`vitest.config.ts`、`Dockerfile`、`.dockerignore` 与 workflow 自身），纯文档提交不跑流水线（也不再为此单开一个 `changes` 任务）。
 
 PR 上的容器冒烟会启动镜像（映射到 3300），确认首页返回 `余额面板`，并从文档里取一个 `/_client/*.css` 名字再请求一次——静态资源必须真的来自二进制内嵌，而不是宿主目录。
 
@@ -352,13 +353,13 @@ Webhook 请求体与参考项目一致（`ref` + `commits`，请求头 `x-github
 
 ### 关于 `bun run verify`
 
-验收脚本按 furin 的产物与响应头重写后已经稳定，**CI 已把它作为门禁**：`quality` 任务在 typecheck、单测、`bun run build` 与 `bun run build:binary` 之后执行 `bun run verify`（41 项 HTTP/SSR/安全断言，起 127.0.0.1:3210 跑生产产物；C40 额外用 3214 的 mock 上游验证过期缓存会在 ISR 再生成里被 awaited 刷新；C41 验证 `POST /feed/refresh` 能让首页 ISR 失效并重新生成；C42 验证自动刷新用的 SPA 数据响应不可缓存、`reload=0` 只失效不重读上游）。任何一项 FAIL 都会让流水线失败，镜像不会构建、也不会触发部署。
+验收脚本按 furin 的产物与响应头重写后已经稳定，**CI 已把它作为门禁**：`quality` 任务先 `bun run build`（furin build + `tsc --noEmit`），再执行 `bun run verify`（41 项 HTTP/SSR/安全断言，起 127.0.0.1:3210 跑生产产物；C04 内部会跑 `bun run test` 并断言用例数；C40 额外用 3214 的 mock 上游验证过期缓存会在 ISR 再生成里被 awaited 刷新；C41 验证 `POST /feed/refresh` 能让首页 ISR 失效并重新生成；C42 验证自动刷新用的 SPA 数据响应不可缓存、`reload=0` 只失效不重读上游）。任何一项 FAIL 都会让流水线失败，镜像不会构建、也不会触发部署。
 
 本地复现同样的门禁：
 
 ```bash
 bun install --frozen-lockfile
-bun run typecheck && bun run test && bun run build && bun run build:binary
+bun run build
 bun run verify
 ```
 

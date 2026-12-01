@@ -9,7 +9,7 @@
 - 验证端口：`VERIFY_PORT=3210`（主服务，fixture 模式 + sentinel key）、`VERIFY_ENV_PORT=3211`（隔离 `.env` 探针）、`VERIFY_LIVE_PORT=3212`（mock 上游）、`VERIFY_NO_KEY_PORT=3213`（缺 Key 探针）、`VERIFY_REFRESH_PORT=3214`（过期缓存刷新探针，mock 上游每次响应都不同）。
 - 验收期间 **仓库 `.env` 逐字节不变**（C31 用快照比对）；`.env.example` 的 `BALANCE_API_URL` / `BALANCE_API_KEY` 保持空值。
 - 单测门槛：**≥ 162 个用例 / 14 个文件**（只增不减；包含 `src/server/__tests__/balance-cache.test.ts` 的缓存再生成 + 手动强制刷新用例、`formatAge` 的数据年龄用例、轨迹幽灵收尾的 `ghosts.test.ts`、自动/手动刷新两种失效模式的 `src/features/dashboard/__tests__/refresh-request.test.ts`，以及额度窗口口径归一化的 `quota window normalisation` / `quota number formatting` 用例，和中转站钱包余额、无限额度、纯文字窗口的 “wallet and balance-only cards” / “balance payload schema” 用例）。
-- **CI 已把 `bun run verify` 作为门禁**：`.github/workflows/build-deploy.yml` 的 `quality` 任务依次跑 typecheck → 单测 → `bun run build` → `bun run build:binary` → `bun run verify`，任一步失败整条流水线失败（镜像不会构建）。
+- **CI 已把 `bun run verify` 作为门禁**：`.github/workflows/build-deploy.yml` 的 `quality` 任务只做一次生产构建——`bun run build`（furin build + `tsc --noEmit`）→ `bun run verify`（其 C04 内部会跑 `bun run test`），任一步失败整条流水线失败（镜像不会构建、不会部署）；单文件编译由镜像构建阶段完成，不与验收重复。
 
 ## 1. 怎么跑
 
