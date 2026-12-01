@@ -25,6 +25,12 @@
 3. **ISR 把 TTFB 从「等上游」变成「命中进程内缓存」**：命中 1–3 ms；只有进程启动后的第一次渲染要跑 loader（余额 + 最多 800 ms 的轨迹种子）。
 4. **CSS 是外部资源、一次 immutable 缓存**：首访多一个阻塞 RTT（br 后约 7 KB），但不会随每份 ISR HTML 重复传输。
 
+> 2026-12-01 首屏 JS 优化：请求路径的光点改用 `src/lib/routing/geometry.ts` 自带的弧长表
+> （`Wire.pointAt`）取点，移除 `svg-path-properties`。同一份 `bun run build` 下首页路由 chunk
+> 102,496 → 75,907 B（gz 36,317 → 27,536，br 30,037 → 23,406），首屏 JS 合计约 427 KB
+> （br 约 120 KB）；文档 HTML（77.5 KB）与 CSS（43.0 KB）不变。**§0 与 §1 的旧数字保留作对照**，
+> §3 的预算已按新值收紧。
+
 ## 1. 构建产物基线（可复现）
 
 ```text
@@ -71,8 +77,8 @@ node -e "const fs=require('fs'),z=require('zlib');for(const f of process.argv.sl
 | 指标 | 现在 | 建议上限 | 测量方式 |
 | --- | ---: | ---: | --- |
 | 入口 `_hydrate-*.js` | 306,337 | ≤ 330,000 | 产物文件字节 |
-| 路由 chunk `index-*.js` | 94,073 | ≤ 100,000 | 产物文件字节 |
-| 首屏 JS 合计 | 440,862 | ≤ 470,000 | 上述相加 |
+| 路由 chunk `page-*.js` | 75,907 | ≤ 80,000 | 产物文件字节 |
+| 首屏 JS 合计 | 427,492 | ≤ 440,000 | 上述相加 |
 | 外部 CSS | 42,174 | ≤ 45,000 | 产物文件字节 |
 | 文档 HTML（fixture） | 32,878 | ≤ 40,000 | `GET /` 的 `Content-Length` |
 | 首屏请求数（文档 + CSS + JS） | 9 | ≤ 10 | 文档里的 link/script 数量 |

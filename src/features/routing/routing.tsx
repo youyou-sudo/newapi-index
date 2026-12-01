@@ -9,7 +9,6 @@
 
 import { Activity, Waypoints } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, useLayoutEffect, useReducer, type CSSProperties } from 'react'
-import { svgPathProperties } from 'svg-path-properties'
 import { Skeleton } from '~/components/ui/skeleton'
 import { expireGhosts, syncGhosts, type GhostTrip, type KnownTrip } from '~/features/routing/ghosts'
 import { emptyStageCopy, SOURCE_NOTICE, durationLabel, bareModel, compactModelLabel, resetLabel, tokensLabel, usedPercentLabel } from '~/features/routing/labels'
@@ -40,11 +39,6 @@ interface RoutingStageProps {
   connected: boolean
   /** 候选卡片上的账户身份画成 ***，默认打码。 */
   masked?: boolean
-}
-
-interface WireSampler {
-  total: number
-  pointAtLength: (length: number) => Point
 }
 
 /**
@@ -454,70 +448,57 @@ function usePrefersReducedMotion(): boolean {
 /** 光点半径（SVG 用户坐标）+ 一点余量：贴在卡片边上时不能被卡片盖掉一半。 */
 const DOT_MARGIN = 7
 
-/** 同一条线只解析一次（卡片数量/布局变了才会出现新的 d）。 */
-const samplerCache = new Map<string, WireSampler>()
+/** 光点半径 + 余量：停在账号卡旁边时整颗都在卡片外。 */
+const HUB_CARD_INSET = 14
 
 /**
- * 沿着画出来的那条 SVG 路径做弧长采样（`svg-path-properties`）。
+ * 光点走的就是 layout 画出来的那条线：`Wire` 自带弧长表（见 lib/routing/geometry），
+ * `pointAt(t)` 以弧长比例取点，点因此一定落在 `<path>` 上；两段线又在网关中心相接，
+ * 没有跳变。
  *
- * 光点走的就是这条 d：以前自己算弧长表，与渲染出来的路径、以及两段路径在网关
- * 处的接缝各算各的，才会出现“点不在线上 / 到网关跳一下”。现在统一交给公共库，
- * 点一定落在路径上；两段又在网关中心相接，于是没有跳变。
+ * 这里按弧长比例工作，不再引入一个按 d 字符串重新解析路径的库——那会把同一份
+ * 贝塞尔曲线再算一遍，并且占掉页面 chunk 里最大的一块第三方代码。
  */
-function samplerFor(wire: Wire): WireSampler {
-  const cached = samplerCache.get(wire.d)
+
+/** 弧长上的余量比例：短线按比例折算，长线仍是固定的几个像素。 */
+function marginFraction(wire: Wire): number {
+  return wire.length > 0 ? Math.min(1, DOT_MARGIN / wire.length) : 0
+}
+
+/** 弧长上的 x 交点（线是单调的，二分即可），按「线 + x」缓存。 */
+const fractionCache = new Map<string, number>()
+
+function fractionAtX(wire: Wire, targetX: number): number {
+  const key = wire.d + '|' + targetX.toFixed(1)
+  const cached = fractionCache.get(key)
   if (cached !== undefined) return cached
-  const properties = new svgPathProperties(wire.d)
-  const total = properties.getTotalLength()
-  const sampler: WireSampler = {
-    total,
-    pointAtLength: (length) =>
-      properties.getPointAtLength(Math.min(total, Math.max(0, length))),
+  let low = 0
+  let high = 1
+  for (let step = 0; step < 24; step += 1) {
+    const mid = (low + high) / 2
+    if (wire.pointAt(mid).x < targetX) low = mid
+    else high = mid
   }
-  // 布局变化会产生新的 d；留一个上限，长跑页面不至于越攒越多。
-  if (samplerCache.size > 240) samplerCache.clear()
-  samplerCache.set(wire.d, sampler)
-  return sampler
+  if (fractionCache.size > 240) fractionCache.clear()
+  fractionCache.set(key, high)
+  return high
 }
 
 /** 沿一条线的弧长区间取点：进出网关的那一小截藏在卡片背后，不参与计时。 */
 function pointOnArc(wire: Wire, t: number, from: number, to: number): Point {
-  const sampler = samplerFor(wire)
   const clamped = Math.min(1, Math.max(0, t))
-  return sampler.pointAtLength(from + (to - from) * clamped)
-}
-
-/** 光点半径 + 余量：停在账号卡旁边时整颗都在卡片外。 */
-const HUB_CARD_INSET = 14
-
-/** 弧长上的 x 交点（线是单调的，二分即可），按「线 + x」缓存。 */
-const arcCache = new Map<string, number>()
-
-function lengthAtX(wire: Wire, targetX: number): number {
-  const key = wire.d + '|' + targetX.toFixed(1)
-  const cached = arcCache.get(key)
-  if (cached !== undefined) return cached
-  const sampler = samplerFor(wire)
-  let low = 0
-  let high = sampler.total
-  for (let step = 0; step < 24; step += 1) {
-    const mid = (low + high) / 2
-    if (sampler.pointAtLength(mid).x < targetX) low = mid
-    else high = mid
-  }
-  if (arcCache.size > 240) arcCache.clear()
-  arcCache.set(key, high)
-  return high
+  return wire.pointAt(from + (to - from) * clamped)
 }
 
 function legArcs(agentWire: Wire, seatWire: Wire | null, hub: Box): LegArcs {
-  const boardTo = lengthAtX(agentWire, hub.x + HUB_CARD_INSET)
+  const boardFrom = marginFraction(agentWire)
+  const boardTo = fractionAtX(agentWire, hub.x + HUB_CARD_INSET)
   if (seatWire === null) {
-    return { boardFrom: DOT_MARGIN, boardTo, outFrom: 0, outTo: 0 }
+    return { boardFrom, boardTo, outFrom: 0, outTo: 0 }
   }
-  const outFrom = lengthAtX(seatWire, hub.x + hub.width - HUB_CARD_INSET)
-  const outTo = Math.max(outFrom, samplerFor(seatWire).total - DOT_MARGIN)
-  return { boardFrom: DOT_MARGIN, boardTo, outFrom, outTo }
+  const outFrom = fractionAtX(seatWire, hub.x + hub.width - HUB_CARD_INSET)
+  const outTo = Math.max(outFrom, 1 - marginFraction(seatWire))
+  return { boardFrom, boardTo, outFrom, outTo }
 }
 
 function pointForFrame(frame: TripFrame, layout: StageLayout, agentIndex: number): Point {
