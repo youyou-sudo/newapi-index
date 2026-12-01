@@ -22,6 +22,7 @@
 - **不展示每日/累计用量**：上游余额接口只返回额度窗口、额度与重置时间，不包含每日用量数据。面板因此不提供 7 / 14 / 30 天区间筛选、每日用量柱状图和累计用量统计，避免把并不存在的数据展示给用户；用量信息只来自各账户的额度窗口（已用比例、剩余额度与重置倒计时）。
 - **额度窗口口径归一化**（`src/lib/balance/derive.ts` 的 `toWindowView`）：上游 `display` 有三种写法混用——“已用 / 总量”、“剩余 / 总量”（DeepAI 的 `剩 193 / 193 theos` + `text: true`）、只有百分比没有总量；`used` 是**已用百分比**而不是绝对量，绝对量在 `amount`。卡片统一按 `display` → `amount` → `used` 的顺序归一，只渲染一条“已用 / 总量 单位”，所以“剩 N / N”不会再被画成 100% 的红条，`73.48 / 4849` 也不会被算成 1.5%。`resetsAt`（周期重置）与 `runsOutAt`（额度到期）分别写成“后重置 / 后到期”。窗口名按档位翻译（`Credits` → 积分、`deepseek-v4.1-flash tokens (est.)` → `deepseek-v4.1-flash Token 估算`），不认识的才原样显示；所有窗口都展示，不再折叠成“另有 N 个额度窗口未显示”。只有余额的中转站账户（OpenKodo 等，上游的 kind: balance 卡片）没有额度窗口，卡片把余额当主读数显示成「可用余额」，不再显示「暂未返回额度窗口」；钱包窗口（balance / spent）、unlimited 与纯文字窗口同样不画进度条，与上游额度卡片的 quotaNoShare() 口径一致。美元等货币额度保留 $ 前缀（$0.73 / $25）；上游把剩余写在前面时（$98.67 left of $100.00）按剩余解析，不会再画成 98.7% 已用。
 - **没有「列表加载中」骨架**：搜索（`q`）输入即筛，与筛选/排序/视图切换一样是本地状态更新，瞬时完成，没有任何路由导航或数据请求；列表不显示单独的骨架或「正在更新」提示（状态行保留为空占位，`role="status"` 也不播报中间态）。唯一带加载态的是「刷新」按钮（`刷新中` + 旋转图标；失败时变成 `重试刷新` 并保留旧数据）。
+- **临时图床（`POST /feed/upload`）**：页面最下方提供上传组件（选图 → 3 / 12 / 24 / 68 小时档位 → 带进度条上传 → 可复制直链）。服务端用 `Bun.Image` 验图并读宽高、用 `Bun.hash`（wyhash，比 MD5 快约 36 倍）算内容哈希当文件名、用 `Bun.s3` 按 `YYYY/MM/DD/<hash>.<ext>` 写对象存储、用 `bun:sqlite` 记账；返回的 URL 一律拼在 `filebox.transmission2.eu.org` 下。每 3 小时一轮的清理任务把过期记录从 SQLite 与 S3 一起删除（详见「临时图床」）。
 - **无提供方详情页、无账号设置页、无对外 API**：面板只保留首页余额总览；`/providers/*`、`/settings`、`/api/*` 一律 404。
 
 ## 技术栈
@@ -73,16 +74,52 @@ Bun 启动时会自动读取仓库根目录的 `.env`；平台注入的环境变
 
 响应头里的 `x-furin-build-id` 就是 manifest 里的 `buildId`，用来确认线上跑的到底是哪次构建。
 
+## 临时图床
+
+首页最下方是上传组件（时间档位 + 进度条 + 可复制 URL），紧跟着一段只讲这个接口的 API 文档。
+
+| 项 | 说明 |
+| --- | --- |
+| 接口 | `POST /feed/upload`，`multipart/form-data` |
+| 字段 | `file`（图片，单文件 ≤ 20 MB，JPG/PNG/WebP/GIF/AVIF）、`ttl`（`3` / `12` / `24` / `68`，小时） |
+| 成功 | `{ ok: true, url, key, hash, format, size, width, height, ttlHours, createdAt, expiresAt, deduped }` |
+| 失败 | `{ ok: false, error }`，400 参数/图片损坏、413 超限、415 格式不支持、502 写存储失败、503 存储未配置 |
+| 鉴权 | 无（页面本身是 new-api 的公开 iframe），靠体积/类型上限与 3 小时清理控制成本 |
+
+管线一次请求内完成：
+
+1. **验图**：`Bun.Image(bytes, { maxPixels }).metadata()` 只读头部，拒绝非图片与像素炸弹；
+2. **哈希**：`Bun.hash(bytes, seed)` 两个种子拼成 32 位十六进制；同一张图（同哈希、同 UTC 日期）落在同一个 key 上，重复上传不会再写一次对象，`deduped` 为 `true`；
+3. **写 S3**：`Bun.s3`（`S3Client`）按 `YYYY/MM/DD/<hash>.<jpg|png|webp|gif|avif>` 写入，对象不公开直连；
+4. **落库**：`bun:sqlite` 记录 key/URL/尺寸/来源字节数/档位/创建与过期时间；
+5. **返回**：`TEMP_IMAGE_PUBLIC_BASE`（**必填**，对外下载 host）+ key；没配 host 时上传直接 503，代码里没有写死的域名兜底。
+
+清理任务在 `src/server.ts` 顶层启动（`startTempImageSweeper()`，`globalThis` 上的 symbol 做幂等），启动时先跑一轮，之后每 3 小时一轮；只按 `expires_at` 判断过期，**先删 S3 对象再删库行**，对象删失败就保留行等下一轮重试，同一 key 还有别的未过期记录时只删行、不动对象（引用计数）。
+
+环境变量（S3 一律用 Bun 的原生约定，`S3_*` 缺失时回落 `AWS_*`）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `S3_BUCKET` | 空（**必填**） | 桶名；为空时上传返回 503 |
+| `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | 空（**必填**） | 凭据；缺失时上传返回 503 |
+| `S3_ENDPOINT` | AWS 默认 | 一个变量管 endpoint + 区域：可只写主机名（`s3.us-east-005.backblazeb2.com`，自动补 `https://`），B2 这类区域写在 host 里的服务商会自动认出来；认不出就交给 Bun 默认（AWS 可留空） |
+| `S3_REGION` | 由 `S3_ENDPOINT` 推导，否则 `us-east-1` | 仅当服务商要求显式区域时再填 |
+| `S3_SESSION_TOKEN` | 空 | 临时凭据 |
+| `TEMP_IMAGE_PUBLIC_BASE` | 空（**必填**） | 对外下载 host（可只写主机名），返回给用户的 URL 全部由它拼接 |
+| `TEMP_IMAGE_DB_PATH` | `./data/temp-images.sqlite` | SQLite 文件路径（与 `--compile embed` 单文件部署时要挂持久卷） |
+| `TEMP_IMAGE_SWEEP_INTERVAL_MS` | `10800000`（3 小时） | 清理间隔，最小 1 分钟 |
+
 ## 目录结构
 
 ```text
 src/pages/          文件式路由（nextjs 风格）：layout.tsx（文档外壳）、page.tsx（首页 ISR）、error.tsx / not-found.tsx（目录边界）
-src/server.ts       Elysia 入口：onRequest CORS + 预检、app.wrap() 把 SPA 数据响应改成 no-store、挂 /feed/routing 与 /feed/refresh、挂 furin、--healthcheck
+src/server.ts       Elysia 入口：onRequest CORS + 预检、app.wrap() 把 SPA 数据响应改成 no-store、挂 /feed/routing 与 /feed/refresh 与 /feed/upload、启动临时图床清理、挂 furin、--healthcheck
 src/api/routing.ts  GET /feed/routing?after=N（增量轨迹，no-store）
 src/api/dashboard.ts POST /feed/refresh[?reload=0]（revalidatePath + 按需强制重读上游，no-store）
-src/server/         server-only 数据层：balance.server.ts、routing.server.ts、reveal.server.ts
-src/lib/            纯逻辑：balance/*（schema/derive/format/auth/search）、routing/*（derive/geometry/timeline/types）、theme.ts
-src/features/       路由文件之外的局部模块：dashboard/*（labels、refresh-request、sort-select 懒加载块）、routing/*（routing.tsx + 纯函数 labels/ghosts/motion/wiring）
+src/api/temp-image.ts POST /feed/upload（multipart：file + ttl，验图 → 写 S3 → 落 SQLite，no-store）
+src/server/         server-only 数据层：balance.server.ts、routing.server.ts、reveal.server.ts、temp-image.server.ts（Bun.Image/Bun.hash/Bun.s3 + bun:sqlite + 3 小时清理）
+src/lib/            纯逻辑：balance/*（schema/derive/format/auth/search）、routing/*（derive/geometry/timeline/types）、temp-image/*（档位/校验/key/URL）、theme.ts
+src/features/       路由文件之外的局部模块：dashboard/*（labels、refresh-request、sort-select 懒加载块）、routing/*（routing.tsx + 纯函数 labels/ghosts/motion/wiring）、temp-image/upload-request.ts（XHR 上传进度）
 src/components/     UI 原语、AppLayout、DefaultCatchBoundary、NotFound
 src/styles/app.css  Tailwind 入口、设计令牌、动效与 reduced-motion 白名单
 bunfig.toml         开发期 Bun 配置（[serve.static] 插件与 FURIN_PUBLIC_* 前缀）
@@ -381,6 +418,8 @@ Bun 会自动加载 `.env`、`.env.local`、`.env.production` 等文件；平台
 | `GATEWAY_WEB_KEY` | 空 | 该页面的访问 key；也可以直接写在 `GATEWAY_WEB_URL` 的 `?k=` 里 |
 | `GATEWAY_WEB_TIMEOUT_MS` | `5000` | 上游网关 web 请求超时 |
 | `REVEAL_IDENTITIES` | 空（**任何环境都默认关闭**） | 设为 `1` 时把真实账号身份发给浏览器，仅用于本机对账 |
+
+临时图床的 `S3_*` / `TEMP_IMAGE_*` 变量见上面的「临时图床」一节。
 
 ### 身份打码与本地对账
 

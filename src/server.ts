@@ -2,6 +2,8 @@ import { furin } from '@teyik0/furin'
 import { Elysia } from 'elysia'
 import { dashboardApi } from './api/dashboard'
 import { routingApi } from './api/routing'
+import { tempImageApi } from './api/temp-image'
+import { startTempImageSweeper } from './server/temp-image.server'
 
 /**
  * 服务端入口：一个 Elysia 应用同时承载路由轨迹 API 与 furin 页面。
@@ -139,6 +141,7 @@ const app = new Elysia()
   })
   .use(routingApi)
   .use(dashboardApi)
+  .use(tempImageApi)
   .use(await furin({ pagesDir: './src/pages', style: 'nextjs' }))
 
 /**
@@ -163,6 +166,15 @@ app.wrap((fetch) => async (request, ...rest) => {
     ? withNavigationDataCacheControl(response)
     : response
 })
+
+/**
+ * 临时图床的过期清理：每 3 小时一轮（启动时先跑一轮）。
+ *
+ * 放在模块顶层而不是 `import.meta.main` 里：`--compile embed` 产物的入口模块
+ * 不保证 `import.meta.main` 为 true，清理任务必须跟着服务一起起来；
+ * `startTempImageSweeper()` 自己用 `globalThis` 上的 symbol 做了幂等保护。
+ */
+startTempImageSweeper()
 
 if (import.meta.main) {
   app.listen(port)

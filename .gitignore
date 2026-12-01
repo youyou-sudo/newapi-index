@@ -11,5 +11,7 @@ dist
 .env.local
 .ref
 .tmp
+# 临时图床的 SQLite 运行状态（TEMP_IMAGE_DB_PATH 默认落在 ./data）
+data
 .assets.generated.ts
 .codegraph

@@ -10,7 +10,7 @@
 import { defineRoute } from '@teyik0/furin'
 import { useRouter } from '@teyik0/furin/link'
 import { t } from 'elysia'
-import { RefreshCw, ArrowUpRight, Clock3, Database, Sparkles, TriangleAlert, LayoutGrid, List, Search, CalendarClock, Layers, Users, type LucideIcon } from 'lucide-react'
+import { RefreshCw, ArrowUpRight, Clock3, Database, Sparkles, TriangleAlert, LayoutGrid, List, Search, CalendarClock, Layers, Users, ImageUp, Copy, Check, type LucideIcon } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, useMemo, type CSSProperties } from 'react'
 import { Badge } from '~/components/ui/badge'
 import { Button, buttonVariants } from '~/components/ui/button'
@@ -22,15 +22,26 @@ import { CACHE_LABELS, STATUS_OPTIONS, kindLabel, renewLabel, resetLabel, window
 import { requestServerRefresh } from '~/features/dashboard/refresh-request'
 import { LazySortSelect } from '~/features/dashboard/sort-select'
 import { RoutingSection } from '~/features/routing/routing'
+import { UploadRequestError, uploadTempImage } from '~/features/temp-image/upload-request'
 import { buildDashboard, applyDashboardFilters } from '~/lib/balance/derive'
 import { formatAge, formatDateTime, formatCountdown, formatNumber, formatPercent, formatQuotaNumber } from '~/lib/balance/format'
 import { parseDashboardSearch, DEFAULT_SEARCH, type DashboardSearch } from '~/lib/balance/search'
 import type { DashboardPayload, SourceInfo, DashboardSummary, AccountView, WindowView } from '~/lib/balance/types'
 import { resolveNewApiDashboardHref } from '~/lib/host-links'
 import type { RoutingFeed } from '~/lib/routing/types'
+import {
+  UPLOAD_ACCEPT,
+  UPLOAD_MAX_BYTES,
+  UPLOAD_TTL_OPTIONS,
+  UPLOAD_REJECTION_MESSAGES,
+  formatUploadBytes,
+  validateUploadCandidate,
+  type TempImageUploadResult,
+} from '~/lib/temp-image/upload'
 import { cn } from '~/lib/utils'
 import { loadBalanceSnapshot } from '~/server/balance.server'
 import { loadRoutingSeed } from '~/server/routing.server'
+import { tempImagePublicBase } from '~/server/temp-image.server'
 
 // === Types ===
 
@@ -53,6 +64,11 @@ interface DashboardPageProps {
    * 解析后随 props 下发：运行时读取，一次构建可以部署多份。
    */
   dashboardHref: string
+  /**
+   * 临时图床的对外下载 host（`TEMP_IMAGE_PUBLIC_BASE`）。由 loader 在请求时读取，
+   * 只用于 API 文档里的示例 URL；真实 URL 由上传接口按同一份配置拼好返回。
+   */
+  uploadBase: string
 }
 
 interface DashboardHeroProps {
@@ -143,6 +159,24 @@ interface AccountWindowsProps {
   max?: number
   compact?: boolean
 }
+
+/** 临时图床上传组件的状态与动作（见 `useTempImageUpload`）。 */
+export interface TempImageUploadController {
+  file: File | null
+  ttlHours: number
+  uploading: boolean
+  /** 0–100；null 表示这一轮还没开始传。 */
+  progress: number | null
+  error: string | null
+  /** 最近一次成功的结果；换文件时清空，避免旧 URL 和新文件对不上。 */
+  result: TempImageUploadResult | null
+  selectFile: (file: File | null) => void
+  selectTtl: (hours: number) => void
+  upload: () => void
+}
+
+/** 复制按钮的三态：还没点、复制成功、复制失败（宿主 iframe 可能禁掉剪贴板）。 */
+type CopyState = 'idle' | 'copied' | 'failed'
 
 // === Mutations ===
 
@@ -400,6 +434,84 @@ export function useLiveCountdown(initialSeconds: number | null): number | null {
   return seconds
 }
 
+/**
+ * 临时图床的上传状态机：选文件 → 选档位 → 上传 → 出可复制 URL。
+ *
+ * 全是浏览器本地状态；唯一的网络动作是 `upload()` 里的一次 `POST /feed/upload`
+ * （走 `uploadTempImage`，用 XHR 才能拿到上传进度）。服务端返回的 `expiresAt`
+ * 原样展示，不在前端自己算过期时间。
+ */
+export function useTempImageUpload(): TempImageUploadController {
+  const [file, setFile] = useState<File | null>(null)
+  const [ttlHours, setTtlHours] = useState(UPLOAD_TTL_OPTIONS[0]?.hours ?? 3)
+  const [uploading, setUploading] = useState(false)
+  const [progress, setProgress] = useState<number | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [result, setResult] = useState<TempImageUploadResult | null>(null)
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+
+  const selectFile = useCallback((next: File | null) => {
+    setFile(next)
+    // 换文件就把上一张的 URL 清掉：留着一个不相干的地址比空着更容易误复制。
+    setResult(null)
+    setProgress(null)
+    setError(null)
+    if (!next) return
+    const rejection = validateUploadCandidate({ mime: next.type, size: next.size })
+    if (rejection) setError(UPLOAD_REJECTION_MESSAGES[rejection])
+  }, [])
+
+  const selectTtl = useCallback((hours: number) => {
+    setTtlHours(hours)
+  }, [])
+
+  const upload = useCallback(async () => {
+    if (!file || uploading) return
+    const rejection = validateUploadCandidate({ mime: file.type, size: file.size })
+    if (rejection) {
+      setError(UPLOAD_REJECTION_MESSAGES[rejection])
+      return
+    }
+
+    setUploading(true)
+    setProgress(0)
+    setError(null)
+    setResult(null)
+
+    try {
+      const uploaded = await uploadTempImage({
+        file,
+        ttlHours,
+        onProgress: (percent) => {
+          if (mounted.current) setProgress(percent)
+        },
+      })
+      if (!mounted.current) return
+      setResult(uploaded)
+      setProgress(100)
+    } catch (failure) {
+      if (!mounted.current) return
+      setError(
+        failure instanceof UploadRequestError || failure instanceof Error
+          ? failure.message
+          : '上传失败，请重试。',
+      )
+      setProgress(null)
+    } finally {
+      if (mounted.current) setUploading(false)
+    }
+  }, [file, ttlHours, uploading])
+
+  return { file, ttlHours, uploading, progress, error, result, selectFile, selectTtl, upload }
+}
+
 // === Route ===
 
 /**
@@ -439,17 +551,23 @@ export const route = defineRoute('/')
     )
     // 控制台入口在请求时从进程环境读取：同一份构建可以部署多份，各自指向
     // 不同的 new-api，不需要重新打包。
-    return { dashboard, routing, dashboardHref: resolveNewApiDashboardHref() }
+    return {
+      dashboard,
+      routing,
+      dashboardHref: resolveNewApiDashboardHref(),
+      uploadBase: tempImagePublicBase(),
+    }
   })
   .head(({ dashboard }) => ({
     meta: [{ title: `余额面板 · ${dashboard.summary.accountCount} 个账户` }],
   }))
-  .page(({ dashboard, routing, dashboardHref, query }) => (
+  .page(({ dashboard, routing, dashboardHref, uploadBase, query }) => (
     <DashboardPage
       dashboard={dashboard}
       search={parseDashboardSearch({ ...query })}
       routingSeed={routing}
       dashboardHref={dashboardHref}
+      uploadBase={uploadBase}
     />
   ))
 
@@ -677,6 +795,10 @@ export function DashboardPage(props: DashboardPageProps) {
           generatedAt={dashboard.generatedAt}
         />
       </section>
+
+      <TempImageUploader />
+
+      <UploadApiDocs publicBase={props.uploadBase} />
     </div>
   )
 }
@@ -1413,5 +1535,313 @@ export function AccountWindows(props: AccountWindowsProps) {
         </p>
       ) : null}
     </div>
+  )
+}
+
+/**
+ * 复制文本：先试 `navigator.clipboard`，失败再退回 `execCommand('copy')`。
+ *
+ * 页面在 new-api 的 sandbox iframe 里是 opaque origin，`clipboard-write` 权限可能
+ * 直接被拒；退路要把文本塞进一个临时 textarea 再选中，这是沙箱里唯一稳定的写法。
+ */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 继续走 execCommand 的退路。
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const copied = document.execCommand('copy')
+    document.body.removeChild(area)
+    return copied
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 页面最下方的临时图床：选图 → 选档位（3 / 12 / 24 / 68 小时）→ 上传 → 可复制 URL。
+ *
+ * 过期由服务端每 3 小时一轮的清理任务负责，这里只展示服务端返回的 `expiresAt`；
+ * 上传动作本身是 `useTempImageUpload` 里的一次 `POST /feed/upload`。
+ */
+export function TempImageUploader() {
+  const controller = useTempImageUpload()
+  const [copyState, setCopyState] = useState<CopyState>('idle')
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (copyState === 'idle') return
+    const timer = window.setTimeout(() => setCopyState('idle'), 2_000)
+    return () => window.clearTimeout(timer)
+  }, [copyState])
+
+  const copyUrl = () => {
+    if (!controller.result) return
+    void copyText(controller.result.url).then((copied) => {
+      setCopyState(copied ? 'copied' : 'failed')
+    })
+  }
+
+  const result = controller.result
+
+  return (
+    <section className="mt-12" aria-labelledby="temp-upload-heading" data-temp-uploader="">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2
+            id="temp-upload-heading"
+            className="text-base font-semibold tracking-tight"
+          >
+            临时图床
+          </h2>
+          <p className="text-muted-foreground mt-0.5 text-xs">
+            上传一张图片，拿到一个到点自动失效的直链。
+          </p>
+        </div>
+        <Badge variant="secondary">≤ {UPLOAD_MAX_BYTES / 1024 / 1024} MB</Badge>
+      </div>
+
+      <Card className="mt-4">
+        <CardContent className="space-y-4 pt-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={inputRef}
+              id="temp-image-file"
+              type="file"
+              accept={UPLOAD_ACCEPT}
+              className="sr-only"
+              disabled={controller.uploading}
+              onChange={(event) => {
+                controller.selectFile(event.currentTarget.files?.[0] ?? null)
+                // 允许重复选择同一个文件（否则换回同一张图不会触发 change）。
+                event.currentTarget.value = ''
+              }}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => inputRef.current?.click()}
+              disabled={controller.uploading}
+            >
+              <ImageUp className="size-3.5" aria-hidden="true" />
+              选择图片
+            </Button>
+            <span className="text-muted-foreground min-w-0 flex-1 truncate text-xs">
+              {controller.file
+                ? `${controller.file.name} · ${formatUploadBytes(controller.file.size)}`
+                : 'JPG / PNG / WebP / GIF / AVIF'}
+            </span>
+          </div>
+
+          <div
+            role="group"
+            aria-label="有效期"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {UPLOAD_TTL_OPTIONS.map((option) => {
+              const selected = controller.ttlHours === option.hours
+              return (
+                <button
+                  key={option.hours}
+                  type="button"
+                  aria-pressed={selected}
+                  disabled={controller.uploading}
+                  onClick={() => controller.selectTtl(option.hours)}
+                  className={cn(
+                    'h-7 rounded-md border px-2.5 text-[0.8rem] transition-colors disabled:opacity-50',
+                    selected
+                      ? 'border-primary/40 bg-primary/10 text-foreground font-medium'
+                      : 'border-border text-muted-foreground hover:bg-muted',
+                  )}
+                >
+                  {option.label}
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <Button
+              type="button"
+              onClick={controller.upload}
+              disabled={!controller.file || controller.uploading}
+            >
+              {controller.uploading ? '上传中…' : '上传'}
+            </Button>
+            {controller.uploading && controller.progress !== null ? (
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <Progress
+                  value={controller.progress}
+                  label="上传进度"
+                  className="max-w-48"
+                />
+                <span className="tabular text-muted-foreground text-[11px]">
+                  {controller.progress}%
+                </span>
+              </div>
+            ) : null}
+          </div>
+
+          {controller.error ? (
+            <p
+              role="alert"
+              className="border-destructive/25 bg-destructive/5 text-destructive rounded-lg border px-2.5 py-1.5 text-xs leading-relaxed"
+            >
+              {controller.error}
+            </p>
+          ) : null}
+
+          {result ? (
+            <div
+              data-temp-upload-result=""
+              className="border-border/70 bg-muted/30 rounded-xl border p-3"
+            >
+              <p className="text-muted-foreground text-[11px]">
+                {formatDateTime(result.expiresAt)} 过期 · {result.width}×
+                {result.height} · {formatUploadBytes(result.size)}
+                {result.deduped ? ' · 同一张图已存在' : ''}
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Input
+                  readOnly
+                  value={result.url}
+                  aria-label="图片下载地址"
+                  className="font-mono text-xs"
+                  onFocus={(event) => event.currentTarget.select()}
+                />
+                <Button type="button" variant="outline" onClick={copyUrl}>
+                  {copyState === 'copied' ? (
+                    <>
+                      <Check className="size-3.5" aria-hidden="true" />
+                      已复制
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="size-3.5" aria-hidden="true" />
+                      复制
+                    </>
+                  )}
+                </Button>
+              </div>
+              {copyState === 'failed' ? (
+                <p role="alert" className="text-muted-foreground mt-1.5 text-[11px]">
+                  复制被浏览器拦下了，请手动选中上面的地址。
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+    </section>
+  )
+}
+
+/** 文档里的字段说明：接口只有两个字段，写全比写“见代码”有用。 */
+const UPLOAD_API_FIELDS: ReadonlyArray<{ name: string; type: string; required: string; desc: string }> = [
+  { name: 'file', type: 'File', required: '必填', desc: '图片文件（JPG / PNG / WebP / GIF / AVIF），≤ 20 MB' },
+  { name: 'ttl', type: 'string', required: '必填', desc: '有效期档位：3 / 12 / 24 / 68（小时）' },
+]
+
+const UPLOAD_API_RESPONSE = (publicBase: string): string => `{
+  "ok": true,
+  "url": "${publicBase}/2026/12/01/<hash>.png",
+  "key": "2026/12/01/<hash>.png",
+  "hash": "<32 位十六进制内容哈希>",
+  "format": "png",
+  "size": 184320,
+  "width": 1024,
+  "height": 768,
+  "ttlHours": 24,
+  "createdAt": "2026-12-01T08:24:19.000Z",
+  "expiresAt": "2026-12-02T08:24:19.000Z",
+  "deduped": false
+}`
+
+/**
+ * API 文档：一段能直接抄的 curl + 字段表 + 失败状态码，不做多语言/分组。
+ *
+ * 示例 URL 里的 host 来自 `TEMP_IMAGE_PUBLIC_BASE`（loader 读环境变量后传进来），
+ * 换外链域名时文档跟着变，不需要改代码。
+ */
+export function UploadApiDocs(props: { publicBase: string }) {
+  // 没配 host 时上传接口本身是 503，这里用占位符而不是任何写死的域名。
+  const publicBase = props.publicBase || 'https://<外链 host>'
+  return (
+    <section className="mt-12" aria-labelledby="upload-api-heading" data-upload-api-docs="">
+      <div>
+        <h2
+          id="upload-api-heading"
+          className="text-base font-semibold tracking-tight"
+        >
+          上传 API
+        </h2>
+        <p className="text-muted-foreground mt-0.5 text-xs">
+          一个 multipart 接口，成功即返回直链；
+        </p>
+      </div>
+
+      <Card className="mt-4">
+        <CardHeader>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="success">POST</Badge>
+            <code className="font-mono text-sm">/feed/upload</code>
+            <span className="text-muted-foreground text-xs">Content-Type: multipart/form-data</span>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <dl className="divide-border/70 border-border/70 divide-y overflow-hidden rounded-xl border">
+            {UPLOAD_API_FIELDS.map((field) => (
+              <div
+                key={field.name}
+                className="grid gap-1 px-3 py-2 sm:grid-cols-[8rem_10rem_1fr] sm:items-baseline sm:gap-3"
+              >
+                <dt className="font-mono text-xs">{field.name}</dt>
+                <dd className="text-muted-foreground text-[11px]">
+                  {field.type} · {field.required}
+                </dd>
+                <dd className="text-muted-foreground text-xs">{field.desc}</dd>
+              </div>
+            ))}
+          </dl>
+
+          <div>
+            <p className="text-muted-foreground mb-1.5 text-[11px]">请求示例</p>
+            <pre className="bg-muted/40 overflow-x-auto rounded-xl p-3 text-[11px] leading-relaxed">
+              <code>{`curl -F "file=@cat.png" -F "ttl=24" \\
+  https://balance.example.com/feed/upload`}</code>
+            </pre>
+          </div>
+
+          <div>
+            <p className="text-muted-foreground mb-1.5 text-[11px]">响应示例</p>
+            <pre className="bg-muted/40 overflow-x-auto rounded-xl p-3 text-[11px] leading-relaxed">
+              <code>{UPLOAD_API_RESPONSE(publicBase)}</code>
+            </pre>
+          </div>
+
+          <div className="text-muted-foreground space-y-1 text-[11px]">
+            <p>
+              失败时返回 <code className="font-mono">{'{ "ok": false, "error": "…" }'}</code>
+              ：400 参数或图片损坏、413 超过 20 MB、415 格式不支持
+            </p>
+            <p>
+              同一张图（同哈希、同日期）重复上传会返回同一 URL，<code className="font-mono">deduped</code>
+              为 true；
+            </p>
+          </div>
+        </CardContent>
+      </Card>
+    </section>
   )
 }
