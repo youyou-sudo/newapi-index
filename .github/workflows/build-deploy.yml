@@ -1,13 +1,16 @@
 # 参考 galzy/.github/workflows/build-deploy.yml：
-#   typecheck → 构建镜像并推送到 GHCR → 触发 Dokploy Webhook 部署。
+#   quality（构建 + 验收）→ 构建镜像并推送到 GHCR → 触发 Dokploy Webhook 部署。
 # 镜像里是 bun build --compile 产出的单文件可执行程序（静态资源内嵌），
 # 运行在 cgr.dev/chainguard/glibc-dynamic 上，健康检查由二进制自带的 --healthcheck 实现。
 #
-# 与参考实现的差异（都是本仓库单一应用带来的简化）：
-#   - 只有一个应用，不需要 matrix 与 apps/** 路径过滤；
-#   - PR 也会跑质量门禁，并在本地 load 镜像做一次容器冒烟（build 不 push）；
-#   - 推送镜像用 "仓库名" 作为镜像名（ghcr.io/<owner>/<repo>），
-#     标签为 package.json 版本 + 短 SHA + latest。
+# 优化点（减少重复操作，缩短构建与部署时间）：
+#   - push 直接用 on.push.paths 过滤，不再单开一个带 checkout 的 changes 任务；
+#   - 质量门禁只做一次生产构建：bun run build 已包含 tsc --noEmit（不再单独 typecheck），
+#     bun run verify 内部就会跑 bun run test 并断言用例数（不再单独 test），
+#     单文件编译交给镜像构建阶段（不再单独 build:binary）；
+#   - 部署 Webhook 合并进镜像任务，省掉一个 runner 的排队与启动。
+#
+# I have nothing but my burger and I want nothing more
 #
 # 需要在仓库里配置：
 #   Secrets:  DEPLOY_WEBHOOK                 Dokploy 服务的 Webhook URL
@@ -18,6 +21,21 @@ name: Build, Test & Deploy
 on:
   push:
     branches: [main]
+    # 只有代码/依赖/构建相关文件变化时才构建镜像；纯文档提交不跑流水线。
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'scripts/**'
+      - 'package.json'
+      - 'bun.lock'
+      - 'tsconfig.json'
+      - 'bunfig.toml'
+      - 'furin.config.ts'
+      - 'furin-env.d.ts'
+      - 'vitest.config.ts'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/build-deploy.yml'
   pull_request:
   workflow_dispatch:
     inputs:
@@ -39,36 +57,6 @@ env:
   BUN_VERSION: 1.4.4
 
 jobs:
-  # 只有代码/依赖/构建相关文件变化时才重新构建镜像；纯文档提交只跑质量门禁。
-  changes:
-    name: Detect changed paths
-    if: ${{ github.event_name == 'push' }}
-    runs-on: ubuntu-latest
-    outputs:
-      code: ${{ steps.filter.outputs.code }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-      - name: Detect changed paths
-        id: filter
-        uses: dorny/paths-filter@v3
-        with:
-          filters: |
-            code:
-              - 'src/**'
-              - 'public/**'
-              - 'scripts/**'
-              - 'package.json'
-              - 'bun.lock'
-              - 'tsconfig.json'
-              - 'bunfig.toml'
-              - 'furin.config.ts'
-              - 'furin-env.d.ts'
-              - 'vitest.config.ts'
-              - 'Dockerfile'
-              - '.dockerignore'
-              - '.github/workflows/build-deploy.yml'
-
   quality:
     name: Typecheck, tests & build
     runs-on: ubuntu-latest
@@ -85,39 +73,25 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Unit tests
-        run: bun run test
-
-      - name: Production build
+      # bun run build = furin build --target bun + tsc --noEmit：类型检查只跑这一次。
+      - name: Build (furin + typecheck)
         run: bun run build
 
-      # 验收矩阵：启动 Bun 服务端包（127.0.0.1:3210）跑 38 项 HTTP/SSR/安全断言。
-      # 必须放在 build 之后、编译单文件之前：--compile embed 会重建 .furin/build/bun，
-      # 不再保留 server.js / client/ 目录，而 verify 需要它们。
+      # 验收矩阵：启动 Bun 服务端包（127.0.0.1:3210）跑 41 项 HTTP/SSR/安全断言，
+      # 其中 C04 自己会跑 bun run test 并断言用例数，所以不再单独跑单测。
+      # 必须放在 build 之后：需要 .furin/build/bun 里的 server.js / client/；
+      # --compile embed 会重建该目录，单文件编译交给下面的镜像构建阶段。
       - name: Acceptance verification
         run: bun run verify
 
-      # 与 Dockerfile 的构建阶段一致：验证单文件编译在 Linux 上可用。
-      - name: Compile standalone binary
-        run: bun run build:binary
-
   image:
     name: Build image
-    needs: [changes, quality]
-    # always() 是为了在 changes 被跳过（PR / dispatch）时仍能执行；
-    # push 时只有代码相关路径变化才重新构建。
-    if: ${{ always() && needs.quality.result == 'success' && (github.event_name != 'push' || needs.changes.outputs.code == 'true') }}
+    needs: [quality]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
       packages: write
-    outputs:
-      image: ${{ steps.meta.outputs.image }}
-      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -203,19 +177,14 @@ jobs:
           test -n "${asset}"
           curl -fsS -o /dev/null "http://127.0.0.1:3300${asset}"
 
-  deploy:
-    name: Trigger Dokploy deployment
-    needs: [image]
-    if: ${{ needs.image.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy)) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Trigger Dokploy webhook
+      # 部署放在同一个任务里，避免为一条 webhook 再排一个 runner。
+      - name: Trigger Dokploy deployment
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy) }}
         env:
           WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK }}
           COMMITS_JSON: ${{ toJSON(github.event.commits) }}
-          IMAGE: ${{ needs.image.outputs.image }}
-          VERSION: ${{ needs.image.outputs.version }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           if [ -z "${WEBHOOK_URL}" ]; then
@@ -248,10 +217,11 @@ jobs:
           echo "部署已触发：${IMAGE}:${VERSION}"
 
       - name: Job summary
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy) }}
         run: |
           {
             echo "### 部署已触发"
             echo ""
-            echo "- 镜像：${{ needs.image.outputs.image }}:${{ needs.image.outputs.version }}"
+            echo "- 镜像：${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}"
             echo "- 提交：${{ github.sha }}"
           } >> "$GITHUB_STEP_SUMMARY"
