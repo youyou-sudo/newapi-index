@@ -21,6 +21,11 @@ RUN bun install --frozen-lockfile
 
 COPY . .
 
+# 运行阶段没有 shell（Chainguard glibc-dynamic），不能在那里 RUN mkdir/chown；
+# 这里先造一个带占位文件的目录，下面用 COPY --chown 带过去（空目录在不同 Docker
+# 版本上的处理不完全一致，放个文件最稳）。
+RUN mkdir -p /app/runtime-data && touch /app/runtime-data/.keep
+
 # BUILD_ID 在 FROM 之前声明后不会自动进入本阶段作用域，需要重复声明。
 ARG BUILD_ID
 ENV BUILD_ID=${BUILD_ID}
@@ -46,6 +51,10 @@ ENV BUILD_ID=${BUILD_ID}
 
 # Chainguard 镜像里的 nonroot 账户是 65532:65532；直接用数字，避免依赖 /etc/passwd。
 COPY --from=build --chown=65532:65532 /app/.furin/build/bun/server /app/server
+
+# 预建数据目录并设好属主：具名卷首次挂载到 /app/data 时会继承这里的属主，
+# 非 root（65532）才能创建 temp-images.sqlite。默认 TEMP_IMAGE_DB_PATH 就落在这里。
+COPY --from=build --chown=65532:65532 /app/runtime-data /app/data
 
 # 非 root 运行（镜像默认用户也是 65532）。
 USER 65532:65532

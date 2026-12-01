@@ -369,6 +369,7 @@ docker run --rm -p 3000:3000 \
 - 构建阶段是 `oven/bun:1.4.4-slim`：`bun install --frozen-lockfile` → `bun run build`（类型错误会让镜像构建失败）→ `bun run build:binary`；
 - 运行阶段是 `cgr.dev/chainguard/glibc-dynamic`（glibc + libgcc/libstdc++ + ca-certificates）+ `/app/server`：没有 Bun 运行时、没有 shell、没有 `node_modules`、没有 curl/wget；
 - 以非 root（`65532:65532`，即镜像自带的 `nonroot`）运行，暴露 3000 端口；
+- 镜像预建了 `/app/data`（属主 `65532:65532`）：把具名卷挂到 `/app/data` 即可，默认的 `TEMP_IMAGE_DB_PATH=./data/temp-images.sqlite` 就落在里面；之前创建过、属主是 root 的旧卷需要重建或手动 `chown`；
 - `HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["/app/server", "--healthcheck"]`：二进制内部的探活超时是 4 秒，给 Docker 的 5 秒留 1 秒余量；
 - 镜像不含 tzdata：页面里的 `Intl.DateTimeFormat` 按 `Asia/Shanghai` 格式化时间，依赖 Bun 内置的 ICU 时区数据（已实测正确）；若以后需要系统时区数据（`/usr/share/zoneinfo`），再自己加一层；
 - 基础镜像提供 `linux/amd64` 与 `linux/arm64` 两个平台；`:latest` 跟随 Chainguard 的安全更新，需要可复现构建时把 `Dockerfile` 里的 `FROM` 改成按 digest 固定；
