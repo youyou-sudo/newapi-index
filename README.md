@@ -89,7 +89,7 @@ Bun 启动时会自动读取仓库根目录的 `.env`；平台注入的环境变
 管线一次请求内完成：
 
 1. **验图**：`Bun.Image(bytes, { maxPixels }).metadata()` 只读头部，拒绝非图片与像素炸弹；
-2. **哈希**：`Bun.hash(bytes, seed)` 两个种子拼成 32 位十六进制；同一张图（同哈希、同 UTC 日期）落在同一个 key 上，重复上传不会再写一次对象，`deduped` 为 `true`；
+2. **哈希**：`Bun.hash(bytes, seed)` 两个种子拼成 32 位十六进制；同一张图（同哈希）算同一条有效记录，重复上传不会再写一次对象，`deduped` 为 `true`，并按「只延长、不缩短」更新过期时间——本次档位算出的 `expiresAt` 更晚才写入，更短就保留原有的剩余时间；
 3. **写 S3**：`Bun.s3`（`S3Client`）按 `YYYY/MM/DD/<hash>.<jpg|png|webp|gif|avif>` 写入，对象不公开直连；
 4. **落库**：`bun:sqlite` 记录 key/URL/尺寸/来源字节数/档位/创建与过期时间；
 5. **返回**：`TEMP_IMAGE_PUBLIC_BASE`（**必填**，对外下载 host）+ key；没配 host 时上传直接 503，代码里没有写死的域名兜底。

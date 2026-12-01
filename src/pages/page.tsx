@@ -1845,8 +1845,8 @@ export function UploadApiDocs(props: { publicBase: string; siteBase: string }) {
               ：400 参数或图片损坏、413 超过 20 MB、415 格式不支持
             </p>
             <p>
-              同一张图（同哈希、同日期）重复上传会返回同一 URL，<code className="font-mono">deduped</code>
-              为 true；
+              同一张图（同哈希）重复上传会返回同一 URL，<code className="font-mono">deduped</code>
+              为 true，过期时间只延长、不缩短；
             </p>
           </div>
         </CardContent>
