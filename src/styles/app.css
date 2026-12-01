@@ -227,18 +227,50 @@
      * 一个层透明度刚好就是「淡淡一层」。
      */
     opacity: 0.14;
+    /*
+     * 覆盖范围按「约半屏」定：主光晕垂直半径 80%、圆心抬到 -20%，下沿正好落到
+     * 60% 视口高度；副光晕（紫）略微收窄、贴住右上角，两者叠起来是一整片，
+     * 而不是挂在顶边的一条。
+     */
     background-image:
       radial-gradient(
-        ellipse 80% 55% at 50% -10%,
+        ellipse 120% 80% at 50% -20%,
         var(--primary),
-        transparent 70%
+        transparent 80%
       ),
       radial-gradient(
-        ellipse 60% 40% at 85% 0%,
+        ellipse 85% 62% at 88% -8%,
         var(--chart-3),
-        transparent 70%
+        transparent 78%
       );
     background-repeat: no-repeat;
+  }
+
+  /*
+   * 抖动层。低透明度、大面积、颜色几乎不变的平滑渐变在 8-bit 色深下会被量化成
+   * 一圈圈等高线——就是肉眼看到的「颜色断层」。这里铺一张 feTurbulence 噪点，
+   * 用 overlay 混合把相邻色阶的边界揉开：噪点均值是中灰，overlay 后整体明暗与
+   * 色相不变，只是多了一层觉察不到、却足够打乱量化台阶的颗粒。
+   *
+   * 噪点的 alpha 被 feComponentTransfer 强制成 1：feTurbulence 本身连 alpha
+   * 一起扰动，保留原样的话颗粒会变成随机的半透明斑点，而不是均匀的噪点。
+   *
+   * 与 body::before 同为 z-index: -1，靠 DOM 顺序（::after 在 ::before 之后）
+   * 叠在光晕之上；overlay 的混合对象就是画布底色 + 光晕本身。
+   */
+  body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    /* 0.1 在深色底上只把像素来回拨动 1~2 个色阶：肉眼是「没有断层」，还到不了
+       「看得见颗粒」的程度。再低就压不住量化台阶了。 */
+    opacity: 0.1;
+    mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncA type='linear' slope='0' intercept='1'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)'/%3E%3C/svg%3E");
+    background-size: 180px 180px;
+    background-repeat: repeat;
   }
 
   ::selection {
