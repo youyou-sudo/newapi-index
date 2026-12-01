@@ -72,7 +72,7 @@ export interface TempImageUploadResult {
   ttlHours: number
   createdAt: string
   expiresAt: string
-  /** true 表示命中了同一张图（同 key）的未过期记录，没有重复写 S3。 */
+  /** true 表示命中了同一张图（同哈希）的未过期记录，没有重复写 S3；过期间只延长、不缩短。 */
   deduped: boolean
 }
 

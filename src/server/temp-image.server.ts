@@ -23,8 +23,8 @@ import {
  * 三件事各自只做一件：
  *
  * 1. **内容哈希当文件名**：`Bun.hash`（wyhash）比 MD5 快约 36 倍（1 MiB 上 0.034ms vs
- *    1.24ms），两个种子拼成 32 位十六进制足够避免同名碰撞；同一张图重复上传落在同一个
- *    key 上，删对象前会先确认没有别的未过期记录还引用它。
+ *    1.24ms），两个种子拼成 32 位十六进制足够避免同名碰撞；同一张图重复上传按哈希命中
+ *    同一条有效记录（日期只影响对象路径），删对象前会先确认没有别的未过期记录还引用它。
  * 2. **Bun.Image 只做验图与读宽高**：`metadata()` 只读头部，不解像素，先用它拒绝
  *    非图片与像素炸弹（`UPLOAD_MAX_PIXELS`），再拿原始字节去哈希——重编码没有任何收益，
  *    用户要的是原图。
@@ -143,6 +143,7 @@ function db(): Database {
   )
   handle.run('CREATE INDEX IF NOT EXISTS idx_temp_images_expires_at ON temp_images (expires_at)')
   handle.run('CREATE INDEX IF NOT EXISTS idx_temp_images_object_key ON temp_images (object_key)')
+  handle.run('CREATE INDEX IF NOT EXISTS idx_temp_images_hash ON temp_images (hash)')
   sqlite = handle
   return handle
 }
@@ -214,8 +215,8 @@ interface StoreInput {
 /**
  * 验图 → 算哈希 → 写 S3 → 落库。
  *
- * 同 key 的未过期记录直接复用（同张图重复上传不重复占存储）：请求的档位更长时把
- * `expires_at` 往后延，绝不缩短。
+ * 同哈希的未过期记录直接复用（同张图重复上传不重复占存储）：本次档位算出的过期时间
+ * 更晚时才把 `expires_at` 往后延，否则原样保留——只延长、不缩短。
  */
 export async function storeTempImage(
   input: StoreInput,
@@ -266,24 +267,30 @@ export async function storeTempImage(
   const key = buildObjectKey({ hash, format: metadata.format, date: new Date(now) })
   const url = buildPublicUrl(publicBase, key)
 
+  // 同一张图按内容哈希认定，而不是按 key：日期分片只决定对象路径，用户重传的还是同一张
+  // 图，应该复用旧 URL 并沿用/延长它的有效期，而不是跨天再写一份对象。
   const existing = db()
     .query<TempImageRow, [string, number]>(
-      `SELECT * FROM temp_images WHERE object_key = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1`,
+      `SELECT * FROM temp_images WHERE hash = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1`,
     )
-    .get(key, now)
+    .get(hash, now)
 
   if (existing) {
     const expiresAt = now + ttlHours * HOUR_MS
-    if (expiresAt > existing.expires_at) {
-      db().run('UPDATE temp_images SET expires_at = ?, ttl_hours = ? WHERE id = ?', [
-        expiresAt,
-        ttlHours,
-        existing.id,
-      ])
-      existing.expires_at = expiresAt
-      existing.ttl_hours = ttlHours
-    }
-    return { record: toRecord(existing), deduped: true }
+    // 只延长、不缩短：比较写进 UPDATE 本身（CASE 读的是执行时的行值），并发下更短的档位
+    // 不可能把别人刚写长的过期时间改回去。ttl_hours 跟 expires_at 用同一份旧值判断。
+    db().run(
+      `UPDATE temp_images
+          SET expires_at = CASE WHEN expires_at < ? THEN ? ELSE expires_at END,
+              ttl_hours = CASE WHEN expires_at < ? THEN ? ELSE ttl_hours END
+        WHERE id = ?`,
+      [expiresAt, expiresAt, expiresAt, ttlHours, existing.id],
+    )
+    // 重读而不是回写内存值：并发请求可能已经写到更晚的时间，响应必须是库里真实那一行。
+    const current = db()
+      .query<TempImageRow, [string]>('SELECT * FROM temp_images WHERE id = ?')
+      .get(existing.id)
+    return { record: toRecord(current ?? existing), deduped: true }
   }
 
   const client = storage()
