@@ -106,6 +106,7 @@ Bun 启动时会自动读取仓库根目录的 `.env`；平台注入的环境变
 | `S3_REGION` | 由 `S3_ENDPOINT` 推导，否则 `us-east-1` | 仅当服务商要求显式区域时再填 |
 | `S3_SESSION_TOKEN` | 空 | 临时凭据 |
 | `TEMP_IMAGE_PUBLIC_BASE` | 空（**必填**） | 对外下载 host（可只写主机名），返回给用户的 URL 全部由它拼接 |
+| `SITE_PUBLIC_BASE` | 空 | 本面板的站点域名（可只写主机名），只用于上传 API 文档里 curl 示例的请求地址；留空显示占位符 |
 | `TEMP_IMAGE_DB_PATH` | `./data/temp-images.sqlite` | SQLite 文件路径（与 `--compile embed` 单文件部署时要挂持久卷） |
 | `TEMP_IMAGE_SWEEP_INTERVAL_MS` | `10800000`（3 小时） | 清理间隔，最小 1 分钟 |
 

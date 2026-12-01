@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { resolveNewApiDashboardHref } from '../host-links'
+import { resolveNewApiDashboardHref, resolveSitePublicBase } from '../host-links'
 
 const ENV_KEY = 'VITE_NEWAPI_DASHBOARD_URL'
 
@@ -40,5 +40,34 @@ describe('resolveNewApiDashboardHref', () => {
     expect(resolveNewApiDashboardHref()).toBe('https://one.example.com/dashboard')
     process.env[ENV_KEY] = 'https://two.example.com/dashboard'
     expect(resolveNewApiDashboardHref()).toBe('https://two.example.com/dashboard')
+  })
+})
+
+describe('resolveSitePublicBase', () => {
+  let original: string | undefined
+
+  beforeEach(() => {
+    original = process.env.SITE_PUBLIC_BASE
+  })
+
+  afterEach(() => {
+    if (original === undefined) delete process.env.SITE_PUBLIC_BASE
+    else process.env.SITE_PUBLIC_BASE = original
+  })
+
+  // 文档里的 curl 示例地址必须由部署方决定：留空就退回占位符，绝不写死域名。
+  it('returns an empty string when unset so the docs fall back to a placeholder', () => {
+    delete process.env.SITE_PUBLIC_BASE
+    expect(resolveSitePublicBase()).toBe('')
+  })
+
+  it('adds https:// to a bare host and trims trailing slashes', () => {
+    process.env.SITE_PUBLIC_BASE = '  balance.example.com/  '
+    expect(resolveSitePublicBase()).toBe('https://balance.example.com')
+  })
+
+  it('keeps an explicit scheme (including plain http)', () => {
+    process.env.SITE_PUBLIC_BASE = 'http://localhost:3000'
+    expect(resolveSitePublicBase()).toBe('http://localhost:3000')
   })
 })

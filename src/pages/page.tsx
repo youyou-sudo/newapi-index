@@ -27,7 +27,7 @@ import { buildDashboard, applyDashboardFilters } from '~/lib/balance/derive'
 import { formatAge, formatDateTime, formatCountdown, formatNumber, formatPercent, formatQuotaNumber } from '~/lib/balance/format'
 import { parseDashboardSearch, DEFAULT_SEARCH, type DashboardSearch } from '~/lib/balance/search'
 import type { DashboardPayload, SourceInfo, DashboardSummary, AccountView, WindowView } from '~/lib/balance/types'
-import { resolveNewApiDashboardHref } from '~/lib/host-links'
+import { resolveNewApiDashboardHref, resolveSitePublicBase } from '~/lib/host-links'
 import type { RoutingFeed } from '~/lib/routing/types'
 import {
   UPLOAD_ACCEPT,
@@ -69,6 +69,11 @@ interface DashboardPageProps {
    * 只用于 API 文档里的示例 URL；真实 URL 由上传接口按同一份配置拼好返回。
    */
   uploadBase: string
+  /**
+   * 本面板自己的站点域名（`SITE_PUBLIC_BASE`）。由 loader 在请求时读取，只用于
+   * 上传 API 文档里的 curl 示例；留空时显示占位符。
+   */
+  siteBase: string
 }
 
 interface DashboardHeroProps {
@@ -556,18 +561,20 @@ export const route = defineRoute('/')
       routing,
       dashboardHref: resolveNewApiDashboardHref(),
       uploadBase: tempImagePublicBase(),
+      siteBase: resolveSitePublicBase(),
     }
   })
   .head(({ dashboard }) => ({
     meta: [{ title: `余额面板 · ${dashboard.summary.accountCount} 个账户` }],
   }))
-  .page(({ dashboard, routing, dashboardHref, uploadBase, query }) => (
+  .page(({ dashboard, routing, dashboardHref, uploadBase, siteBase, query }) => (
     <DashboardPage
       dashboard={dashboard}
       search={parseDashboardSearch({ ...query })}
       routingSeed={routing}
       dashboardHref={dashboardHref}
       uploadBase={uploadBase}
+      siteBase={siteBase}
     />
   ))
 
@@ -798,7 +805,7 @@ export function DashboardPage(props: DashboardPageProps) {
 
       <TempImageUploader />
 
-      <UploadApiDocs publicBase={props.uploadBase} />
+      <UploadApiDocs publicBase={props.uploadBase} siteBase={props.siteBase} />
     </div>
   )
 }
@@ -1772,11 +1779,13 @@ const UPLOAD_API_RESPONSE = (publicBase: string): string => `{
  * API 文档：一段能直接抄的 curl + 字段表 + 失败状态码，不做多语言/分组。
  *
  * 示例 URL 里的 host 来自 `TEMP_IMAGE_PUBLIC_BASE`（loader 读环境变量后传进来），
- * 换外链域名时文档跟着变，不需要改代码。
+ * 换外链域名时文档跟着变，不需要改代码；curl 的请求地址来自 `SITE_PUBLIC_BASE`，
+ * 没配就用占位符，不写死任何域名。
  */
-export function UploadApiDocs(props: { publicBase: string }) {
+export function UploadApiDocs(props: { publicBase: string; siteBase: string }) {
   // 没配 host 时上传接口本身是 503，这里用占位符而不是任何写死的域名。
   const publicBase = props.publicBase || 'https://<外链 host>'
+  const siteBase = props.siteBase || 'https://<本站域名>'
   return (
     <section className="mt-12" aria-labelledby="upload-api-heading" data-upload-api-docs="">
       <div>
@@ -1819,7 +1828,7 @@ export function UploadApiDocs(props: { publicBase: string }) {
             <p className="text-muted-foreground mb-1.5 text-[11px]">请求示例</p>
             <pre className="bg-muted/40 overflow-x-auto rounded-xl p-3 text-[11px] leading-relaxed">
               <code>{`curl -F "file=@cat.png" -F "ttl=24" \\
-  https://balance.example.com/feed/upload`}</code>
+  ${siteBase}/feed/upload`}</code>
             </pre>
           </div>
 
