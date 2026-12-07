@@ -60,8 +60,11 @@ const REMAINING_DISPLAY = /^\s*(?:剩|剩余|剩餘|remaining|left)(?:\s|$)/i
 /**
  * 另一种剩余口径把剩余量写在前面：“$98.67 left of $100.00”（OpenKodo 的月额度）。
  * 这时第一个数字是剩余，不是已用；按字面求商会把 1.3% 画成 98.7%。
+ * 单位词也可能夹在剩余量和 “left of” 之间（“59.72 credits left of 100.00”），
+ * 所以数字后面允许跟一个单位词；不带 “of” 的
+ * “0.03 / 25 credits · ~28,299 left” 仍然是已用在前的成对串。
  */
-const REMAINING_OF = /\d[\d.,]*\s*[kKmM]?\s*(?:left|remaining)\s+of\b/i
+const REMAINING_OF = /\d[\d.,]*\s*[kKmM]?\s*(?:[a-z]{2,}\s+)?(?:left|remaining)\s+of\b/i
 
 function isRemainingDisplay(window: BalanceWindow): boolean {
   if (window.text === true) return true

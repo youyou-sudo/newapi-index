@@ -354,6 +354,65 @@ describe('quota window normalisation', () => {
     expect(month.percent).toBeCloseTo(1.33, 2)
     expect(month.display).toBe('$1.33 / $100')
   })
+
+  it('reads a unit word between the remaining amount and "left of"', () => {
+    // OpenKodo 实测的 Month 窗口：剩余量和 "left of" 之间还夹着单位 "credits"。
+    // 只认 "$98.67 left of" 时这个窗口落到已用口径：59.72 被当已用，
+    // 进度条从 40% 翻到 60%，等于凭空宣布账户快用光了。
+    const month = toWindowView(
+      {
+        name: 'Month',
+        used: 40.28,
+        display: '59.72 credits left of 100.00',
+        amount: 40.28,
+        limit: 100,
+        unit: 'credits',
+      },
+      NOW,
+    )
+    expect(month.used).toBeCloseTo(40.28, 2)
+    expect(month.remaining).toBeCloseTo(59.72, 2)
+    expect(month.percent).toBeCloseTo(40.28, 2)
+    expect(month.display).toBe('40.28 / 100 credits')
+  })
+
+  it('keeps a used-first pair used-first when it only ends with "left"', () => {
+    // 另一个 OpenKodo 窗口：末尾的 "~28,299 left" 只是旁注，没有 "of"。
+    // 把它误判成剩余，0.03 / 25 会翻成 99.88%——账户被冤枉成几乎耗尽。
+    const view = toWindowView(
+      {
+        name: 'Credits',
+        used: 0.03,
+        limit: 25,
+        unit: 'credits',
+        display: '0.03 / 25.00 credits · ~28,299 left',
+      },
+      NOW,
+    )
+    expect(view.used).toBeCloseTo(0.03, 2)
+    expect(view.percent).toBeCloseTo(0.12, 2)
+    expect(view.percent).not.toBeCloseTo(99.88, 2)
+    expect(view.display).toBe('0.03 / 25 credits')
+  })
+
+  it('keeps the k/M scale and the "remaining of" wording working', () => {
+    // 单位词是可选的额外一段，不能吃掉数字后面的 k/M 缩放：
+    // "1.5k credits left of 50k" 仍要读成剩 1,500 / 总共 50,000。
+    const scaled = toWindowView(
+      { name: 'Credits', display: '1.5k credits left of 50k' },
+      NOW,
+    )
+    expect(scaled.used).toBe(48_500)
+    expect(scaled.percent).toBeCloseTo(97, 2)
+
+    // "remaining of" 是同一口径的另一种写法，改 "left of" 时别把它弄丢。
+    const remainingOf = toWindowView(
+      { name: 'Month', display: '59.72 credits remaining of 100.00' },
+      NOW,
+    )
+    expect(remainingOf.used).toBeCloseTo(40.28, 2)
+    expect(remainingOf.remaining).toBeCloseTo(59.72, 2)
+  })
 })
 
 describe('wallet and balance-only cards', () => {
