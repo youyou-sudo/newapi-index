@@ -469,20 +469,26 @@
     }
   }
 
+  /* 光点现在挂在 RF 节点里的一个 div 上（不再是 SVG circle）：视觉靠背景/描边。 */
   .route-pkt {
-    fill: var(--agent, var(--primary));
-    filter: drop-shadow(0 0 3px color-mix(in oklch, var(--agent, var(--primary)) 60%, transparent));
+    position: absolute;
+    width: 9px;
+    height: 9px;
+    /* translate(x,y) 落在圆心上：动画写的是路径上的点，不是左上角。 */
+    margin: -4.5px 0 0 -4.5px;
+    border-radius: 9999px;
+    background: var(--agent, var(--primary));
+    box-shadow: 0 0 3px color-mix(in oklch, var(--agent, var(--primary)) 60%, transparent);
   }
 
   .route-pkt[data-return='true'] {
-    fill: var(--card);
-    stroke: var(--agent, var(--primary));
-    stroke-width: 2.25;
+    background: var(--card);
+    border: 2.25px solid var(--agent, var(--primary));
   }
 
   .route-pkt[data-failed='true'] {
-    fill: var(--agent, var(--primary));
-    stroke: var(--destructive);
+    background: var(--agent, var(--primary));
+    border: 2px solid var(--destructive);
   }
 
   .route-pkt[data-held='true'] {
@@ -516,4 +522,29 @@
       animation: none;
     }
   }
+}
+
+/*
+ * React Flow 接管舞台：连接点不可见、画布透明、鼠标保持默认。
+ *
+ * 这一块刻意写在所有 @layer 之外：@xyflow/react/dist/style.css 整个在 @layer xyflow
+ * 里，而未分层的规则按层叠规则赢过任何层，所以这几条覆盖不需要 !important。
+ */
+.react-flow__handle {
+  opacity: 0;
+  pointer-events: none;
+  border: 0;
+  background: transparent;
+}
+
+.react-flow {
+  background: transparent;
+}
+
+.react-flow__pane {
+  cursor: default;
+}
+
+.react-flow__attribution {
+  display: none;
 }

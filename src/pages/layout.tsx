@@ -4,6 +4,9 @@ import { hostThemeInitScript } from '~/lib/theme'
 // 普通 CSS 导入：furin 会把 app.css 编进客户端资产图（外部样式表 <link>），
 // 主题与 Tailwind 工具类因此和 HTML 一起到达，不需要内联样式那一套。
 import '~/styles/app.css'
+// @xyflow/react 的样式在 @layer xyflow 里，必须排在 app.css 之后：图层顺序按首次
+// 声明的顺序定，舞台自己的覆盖规则（app.css 末尾那一块）则完全不进层。
+import '@xyflow/react/dist/style.css'
 
 /**
  * 文档外壳。
