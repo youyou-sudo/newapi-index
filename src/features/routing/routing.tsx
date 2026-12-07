@@ -7,6 +7,18 @@
  * 区块顺序固定为 Types → Mutations → Route → Subcomponents。
  */
 
+import {
+  Handle,
+  Position,
+  ReactFlow,
+  getBezierPath,
+  type Edge,
+  type EdgeProps,
+  type EdgeTypes,
+  type Node,
+  type NodeProps,
+  type NodeTypes,
+} from '@xyflow/react'
 import { Activity, Waypoints } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, useLayoutEffect, useReducer, type CSSProperties } from 'react'
 import { Skeleton } from '~/components/ui/skeleton'
@@ -15,9 +27,9 @@ import { emptyStageCopy, SOURCE_NOTICE, durationLabel, bareModel, compactModelLa
 import { advanceDot, dotTrip } from '~/features/routing/motion'
 import { computeWiring, focusTrip, type WireState } from '~/features/routing/wiring'
 import { deriveRoutingView } from '~/lib/routing/derive'
-import { easeInOut, hubCentre, layoutStage, stageMetrics, type Box, type Point, type StageLayout, type Wire } from '~/lib/routing/geometry'
+import { easeInOut, layoutStage, stageMetrics, type Box, type Point } from '~/lib/routing/geometry'
 import { frameForTrip, type TripFrame } from '~/lib/routing/timeline'
-import type { RoutingFeed, RoutingView, RoutingRoute, RoutingSnapshot, RoutingSourceInfo, TripView, AgentView, SeatView } from '~/lib/routing/types'
+import type { RoutingFeed, RoutingView, RoutingRoute, RoutingSnapshot, RoutingSourceInfo, TripView, SeatView } from '~/lib/routing/types'
 import { cn } from '~/lib/utils'
 
 // === Types ===
@@ -41,25 +53,46 @@ interface RoutingStageProps {
   masked?: boolean
 }
 
-/**
- * 两段「看得见」的弧长区间。
- *
- * 两条线都在网关中心相接；进/出网关的那一小截（左边进去一点、右边出来一点）
- * 整颗光点都藏在卡片背后，计时只算看得见的部分——所以重做接缝之后网关照旧
- * 是同样的速度，不会因为多走了卡片背后那几十像素而变慢。
- */
-interface LegArcs {
-  /** 客户端卡片右边 -> 网关卡片里面一点。 */
-  boardFrom: number
-  boardTo: number
-  /** 网关卡片里面一点 -> 账号卡片左边。 */
-  outFrom: number
-  outTo: number
+/** 舞台节点的 data：一个类型一份，组件只读自己那一份。 */
+interface AgentNodeData extends Record<string, unknown> {
+  label: string
+  hue: string
+  model: string | null
+  active: boolean
+  masked: boolean
+  compact: boolean
 }
 
-interface NodeProps {
-  box: Box
+interface HubNodeData extends Record<string, unknown> {
+  enabled: boolean
+  count: number
+  compact: boolean
 }
+
+interface SeatNodeData extends Record<string, unknown> {
+  seat: SeatView
+  state: WireState
+  hue: string | null
+  held: boolean
+  tone: SeatTone
+  status: string | null
+  rank: number | null
+  nowMs: number
+  masked: boolean
+  compact: boolean
+}
+
+/** 连线的 data：静态状态由 computeWiring 给，逐帧动画只在 DOM 上抬状态。 */
+interface WireEdgeData extends Record<string, unknown> {
+  state: WireState
+  hue: string | null
+}
+
+type AgentFlowNode = Node<AgentNodeData, 'agent'>
+type HubFlowNode = Node<HubNodeData, 'hub'>
+type SeatFlowNode = Node<SeatNodeData, 'seat'>
+type StageNode = AgentFlowNode | HubFlowNode | SeatFlowNode
+type StageEdge = Edge<WireEdgeData, 'route-wire'>
 
 // === Mutations ===
 
@@ -389,15 +422,27 @@ function Narrative(props: { view: RoutingView; masked: boolean }) {
 
 // === Subcomponents ===
 
+// I have nothing but my burger and I want nothing more
+
+/**
+ * RF 的节点/边类型表：模块级常量。
+ *
+ * 每次渲染新建一个对象会让 RF 认为所有节点都换了实现，整张图重建（每帧都在跑
+ * 动画，重建就等于一直在闪）。所以这张表只建一次。
+ */
+const NODE_TYPES: NodeTypes = { agent: AgentNode, hub: HubNode, seat: SeatNode }
+const EDGE_TYPES: EdgeTypes = { 'route-wire': RouteWire }
+
+/** 舞台是只读的：RF 仍然要求这两个回调，全部吞掉。 */
+const NOOP_NODES = () => {}
+const NOOP_EDGES = () => {}
+
 /** 舞台的最小高度：只有一两个节点时也不至于被压成一条。 */
 const MIN_STAGE_HEIGHT = 184
 /** 舞台上下留白，与 geometry.ts 的 padding 呼应（只用于算高度）。 */
 const STAGE_PADDING = 76
 /** 上限放宽到能放下 10 张候选卡：卡片有三行文字，压缩会裁字。 */
 const MAX_STAGE_HEIGHT = 900
-/** 渠道分组框与卡片之间的留白。 */
-const GROUP_PAD = 6
-
 /** 连线状态的强弱：实线 < 流动虚线；rest / idle 都只是“没亮”。 */
 const WIRE_RANK: Record<WireState, number> = { idle: 0, rest: 1, lit: 2, live: 3 }
 
@@ -415,7 +460,19 @@ function mergeState(base: WireState, animated: WireState): WireState {
 function useClientNow(clockOffset: number): number {
   const [nowMs, setNowMs] = useState(0)
   useEffect(() => {
-    const tick = () => setNowMs(Date.now() + clockOffset)
+    /**
+     * 只认“第几分钟”，不认毫秒。
+     *
+     * 时钟偏移每轮轮询都会更新（服务端时刻 - 本机时刻），这个 effect 因此每 1.2 秒重跑
+     * 一次。如果每次都写一个新的 nowMs，候选卡片的节点对象就每轮重建，React Flow 会把
+     * 这些节点重新 adopt 一遍、各自重新 observe 一次——那个 ResizeObserver 回路就又被
+     * 喂了一口。可“6 天后重置”这句话本来就是分钟级的，按分钟收敛没有任何视觉差别。
+     */
+    const minuteOf = (value: number) => Math.floor(value / 60_000)
+    const tick = () => {
+      const next = Date.now() + clockOffset
+      setNowMs((before) => (minuteOf(before) === minuteOf(next) ? before : next))
+    }
     tick()
     const handle = setInterval(tick, 60_000)
     return () => clearInterval(handle)
@@ -436,104 +493,196 @@ function usePrefersReducedMotion(): boolean {
 }
 
 /**
- * Frame -> 舞台坐标：点走的就是画出来的那条线（agentWire / seatWire）。
+ * 连线路径登记表：边组件把渲染出来的 `<path>` 挂进来，逐帧动画按 edgeId 取。
  *
- * 以前走的是“腿”（节点中心到节点中心的另一条曲线）：点和线是两条不同的曲线，
- * 点还会浮在节点卡片上面，看着像没走在路径上。现在两者同源，点只在网关卡片后面
- * 穿过一次（那一段本来就看不见）。
+ * 光点位置不再手算贝塞尔弧长——直接问浏览器要这条路径上的点
+ * （`getTotalLength()` / `getPointAtLength()`）。手算的那份几何一旦和渲染出来的
+ * 曲线差半个像素，点就会浮在线旁边；这里两者天然是同一条 `<path>`。
+ */
+const wirePaths = new Map<string, SVGPathElement>()
+
+/**
+ * 光点登记表。
+ *
+ * DotNode 是 RF 里单独渲染的组件，拿不到舞台组件的 ref，所以这张表提到模块级：
+ * 逐帧动画按 routeId 取它这一帧要写 transform 的那个 div。
+ */
+const dotRegistry = new Map<number, HTMLElement>()
+
+/** 沿一条已渲染的连线取点：t 是整条线的弧长比例。取不到返回 null。 */
+function pointOnWire(edgeId: string, t: number): Point | null {
+  const path = wirePaths.get(edgeId)
+  if (!path) return null
+  let length = 0
+  try {
+    length = path.getTotalLength()
+  } catch {
+    // 还没进文档 / 浏览器不支持 SMIL 几何：这一帧就不画点。
+    return null
+  }
+  if (!Number.isFinite(length) || length <= 0) return null
+  const clamped = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0))
+  try {
+    const point = path.getPointAtLength(length * clamped)
+    return Number.isFinite(point.x) && Number.isFinite(point.y)
+      ? { x: point.x, y: point.y }
+      : null
+  } catch {
+    return null
+  }
+}
+
+/** 网关卡片中心：取不到连线时所有阶段都退回这里，绝不产生 NaN。 */
+function hubMiddle(hub: Box): Point {
+  return { x: hub.x + hub.width / 2, y: hub.y + hub.height / 2 }
+}
+
+/**
+ * Frame -> 舞台坐标：点走的就是画出来的那条线。
+ *
+ * 智能体线 / 候选线都按稳定键（agent.key / seat.key）找路径，所以幽灵即使带着旧
+ * 视图里的列位置，也只会点亮它真正归属的那条线。
  *
  * 进度按 easeInOut 映射成位置：起步和到站都慢、中段快一点，点才不像被瞬移过去。
  * 时长在 timeline.ts（BOARD_MS / OUT_MS / BACK_MS / HOME_MS），想整体快慢改那里。
  */
-/** 光点半径（SVG 用户坐标）+ 一点余量：贴在卡片边上时不能被卡片盖掉一半。 */
-const DOT_MARGIN = 7
-
-/** 光点半径 + 余量：停在账号卡旁边时整颗都在卡片外。 */
-const HUB_CARD_INSET = 14
-
-/**
- * 光点走的就是 layout 画出来的那条线：`Wire` 自带弧长表（见 lib/routing/geometry），
- * `pointAt(t)` 以弧长比例取点，点因此一定落在 `<path>` 上；两段线又在网关中心相接，
- * 没有跳变。
- *
- * 这里按弧长比例工作，不再引入一个按 d 字符串重新解析路径的库——那会把同一份
- * 贝塞尔曲线再算一遍，并且占掉页面 chunk 里最大的一块第三方代码。
- */
-
-/** 弧长上的余量比例：短线按比例折算，长线仍是固定的几个像素。 */
-function marginFraction(wire: Wire): number {
-  return wire.length > 0 ? Math.min(1, DOT_MARGIN / wire.length) : 0
-}
-
-/** 弧长上的 x 交点（线是单调的，二分即可），按「线 + x」缓存。 */
-const fractionCache = new Map<string, number>()
-
-function fractionAtX(wire: Wire, targetX: number): number {
-  const key = wire.d + '|' + targetX.toFixed(1)
-  const cached = fractionCache.get(key)
-  if (cached !== undefined) return cached
-  let low = 0
-  let high = 1
-  for (let step = 0; step < 24; step += 1) {
-    const mid = (low + high) / 2
-    if (wire.pointAt(mid).x < targetX) low = mid
-    else high = mid
-  }
-  if (fractionCache.size > 240) fractionCache.clear()
-  fractionCache.set(key, high)
-  return high
-}
-
-/** 沿一条线的弧长区间取点：进出网关的那一小截藏在卡片背后，不参与计时。 */
-function pointOnArc(wire: Wire, t: number, from: number, to: number): Point {
-  const clamped = Math.min(1, Math.max(0, t))
-  return wire.pointAt(from + (to - from) * clamped)
-}
-
-function legArcs(agentWire: Wire, seatWire: Wire | null, hub: Box): LegArcs {
-  const boardFrom = marginFraction(agentWire)
-  const boardTo = fractionAtX(agentWire, hub.x + HUB_CARD_INSET)
-  if (seatWire === null) {
-    return { boardFrom, boardTo, outFrom: 0, outTo: 0 }
-  }
-  const outFrom = fractionAtX(seatWire, hub.x + hub.width - HUB_CARD_INSET)
-  const outTo = Math.max(outFrom, 1 - marginFraction(seatWire))
-  return { boardFrom, boardTo, outFrom, outTo }
-}
-
-function pointForFrame(frame: TripFrame, layout: StageLayout, agentIndex: number): Point {
-  // seatIndex < 0：这个落点被 MAX_SEATS 挤掉了，点按“还没落座”处理，停在网关，
-  // 不要飞到 layout.seatWire(-1) 造出来的假坐标上。
-  const seatWire =
-    frame.seatIndex === null || frame.seatIndex < 0 ? null : layout.seatWire(frame.seatIndex)
-  const agentWire = layout.agentWire(agentIndex)
-  const arcs = legArcs(agentWire, seatWire, layout.hub)
+function pointForFrame(
+  frame: TripFrame,
+  hub: Box,
+  agentKey: string | null,
+  seatKey: string | null,
+): Point {
+  const rest = hubMiddle(hub)
   const travel = easeInOut(frame.progress)
+  const onAgent = (t: number): Point =>
+    (agentKey === null ? null : pointOnWire(`aw:${agentKey}`, t)) ?? rest
+  const onSeat = (t: number): Point =>
+    (seatKey === null ? null : pointOnWire(`sw:${seatKey}`, t)) ?? rest
   switch (frame.phase) {
     case 'boarding':
-      return pointOnArc(agentWire, travel, arcs.boardFrom, arcs.boardTo)
+      return onAgent(travel)
     case 'outbound':
-      return seatWire
-        ? pointOnArc(seatWire, travel, arcs.outFrom, arcs.outTo)
-        : hubCentre(layout)
+      return onSeat(travel)
     case 'held':
-      return seatWire ? pointOnArc(seatWire, 1, arcs.outFrom, arcs.outTo) : hubCentre(layout)
+      return onSeat(1)
     case 'back':
-      return seatWire
-        ? pointOnArc(seatWire, 1 - travel, arcs.outFrom, arcs.outTo)
-        : hubCentre(layout)
-    case 'home': {
+      return onSeat(1 - travel)
+    case 'home':
       // 先回网关、再回客户端：两段各占一半时间，各自也是 easeInOut。
-      if (travel < 0.5) {
-        return seatWire
-          ? pointOnArc(seatWire, 1 - travel * 2, arcs.outFrom, arcs.outTo)
-          : hubCentre(layout)
-      }
-      return pointOnArc(agentWire, 1 - (travel - 0.5) * 2, arcs.boardFrom, arcs.boardTo)
+      return travel < 0.5 ? onSeat(1 - travel * 2) : onAgent(1 - (travel - 0.5) * 2)
+    default:
+      return rest
+  }
+}
+
+/**
+ * 列表结构缓存：语义没变的元素复用上一轮的引用；整张表都没变时连数组也复用。
+ *
+ * React Flow 把 nodes/edges 当受控输入：数组或元素换成新对象，它就把节点重新 adopt
+ * 一遍，然后每个节点都会**重新 observe 一次自己**。observe() 必定立刻投递一次回调，
+ * 而 RF 在那个回调里同步测量、再更新内部状态——同一帧里剩下的通知投递不完，浏览器就报
+ * “ResizeObserver loop completed with undelivered notifications”。
+ *
+ * 这里节点表每 1.2 秒（一轮轮询）重建一次，所以那个回路每轮都重放：卡片尺寸明明一个
+ * 像素都没变，错误却一直在涨。只让真正变了的字段产出新对象，这条回路就没有触发源。
+ */
+function reuseStable<T extends { id: string }>(
+  cache: { current: { list: Array<T>; byId: Map<string, T> } },
+  next: Array<T>,
+  same: (a: T, b: T) => boolean,
+): Array<T> {
+  const byId = new Map<string, T>()
+  let changed = next.length !== cache.current.list.length
+  const list = next.map((value) => {
+    const before = cache.current.byId.get(value.id)
+    if (before !== undefined && same(before, value)) {
+      byId.set(value.id, before)
+      return before
+    }
+    changed = true
+    byId.set(value.id, value)
+    return value
+  })
+  // 全部复用：连数组都不换，这一轮 RF 完全不动。
+  if (!changed) return cache.current.list
+  cache.current = { list, byId }
+  return list
+}
+
+/** 候选卡片上真正画出来的那几个字段；轮询会重建 SeatView，引用不同但内容往往一样。 */
+function sameSeatView(a: SeatView, b: SeatView): boolean {
+  if (a === b) return true
+  return (
+    a.key === b.key &&
+    a.who === b.who &&
+    a.name === b.name &&
+    a.model === b.model &&
+    a.plan === b.plan &&
+    a.kind === b.kind &&
+    a.usedPercent === b.usedPercent &&
+    a.tokens === b.tokens &&
+    a.renews[0] === b.renews[0] &&
+    (a.fallback ?? false) === (b.fallback ?? false)
+  )
+}
+
+/** 两个舞台节点渲染出来的东西是否一样：位置、尺寸，以及各自 data 里的每个取值。 */
+function sameStageNode(a: StageNode, b: StageNode): boolean {
+  if (a.type !== b.type) return false
+  if (a.position.x !== b.position.x || a.position.y !== b.position.y) return false
+  if (a.style?.width !== b.style?.width || a.style?.height !== b.style?.height) return false
+  if (a.data === b.data) return true
+  switch (a.type) {
+    case 'agent': {
+      const next = (b as AgentFlowNode).data
+      return (
+        a.data.label === next.label &&
+        a.data.hue === next.hue &&
+        a.data.model === next.model &&
+        a.data.active === next.active &&
+        a.data.masked === next.masked &&
+        a.data.compact === next.compact
+      )
+    }
+    case 'hub': {
+      const next = (b as HubFlowNode).data
+      return (
+        a.data.enabled === next.enabled &&
+        a.data.count === next.count &&
+        a.data.compact === next.compact
+      )
+    }
+    case 'seat': {
+      const next = (b as SeatFlowNode).data
+      return (
+        sameSeatView(a.data.seat, next.seat) &&
+        a.data.state === next.state &&
+        a.data.hue === next.hue &&
+        a.data.held === next.held &&
+        a.data.tone === next.tone &&
+        a.data.status === next.status &&
+        a.data.rank === next.rank &&
+        a.data.nowMs === next.nowMs &&
+        a.data.masked === next.masked &&
+        a.data.compact === next.compact
+      )
     }
     default:
-      return hubCentre(layout)
+      return false
   }
+}
+
+/** 连线的端点与状态没变就复用：RF 同样按引用判断边有没有变。 */
+function sameStageEdge(a: StageEdge, b: StageEdge): boolean {
+  return (
+    a.source === b.source &&
+    a.target === b.target &&
+    a.sourceHandle === b.sourceHandle &&
+    a.targetHandle === b.targetHandle &&
+    a.type === b.type &&
+    a.data?.state === b.data?.state &&
+    a.data?.hue === b.data?.hue
+  )
 }
 
 export function RoutingStage(props: RoutingStageProps) {
@@ -559,19 +708,56 @@ export function RoutingStage(props: RoutingStageProps) {
     return Math.min(MAX_STAGE_HEIGHT, Math.max(MIN_STAGE_HEIGHT, rows * rowHeight + stagePadding))
   }, [rowHeight, stagePadding, view.agents.length, view.seats.length])
 
+  /**
+   * 容器宽度 -> viewportWidth。
+   *
+   * 这里必须防自反馈环：`setViewportWidth` 会改 scale，scale 改外层 div 的高度，
+   * 高度一变页面的纵向滚动条可能出现/消失，容器 `clientWidth` 跟着差约 15px，
+   * 于是又触发一次 RO 通知——同一帧里没投递完的通知就是浏览器反复报的
+   * “ResizeObserver loop completed with undelivered notifications”。
+   *
+   * 所以 RO 回调只**排队**、不当场 setState：下一帧再读一次宽度，差不到 1px 就当
+   * 没变过（亚像素抖动不写状态，环路在第一圈就断了）。首帧那一次测量仍然是同步的，
+   * 否则等比缩放的初值会慢一帧、先按 scale=1 画一下再跳。
+   */
   useLayoutEffect(() => {
     const host = containerRef.current
     if (!host) return
-    const measure = () => setViewportWidth(host.clientWidth)
-    measure()
-    const observer = new ResizeObserver(measure)
+    /** 上一次真正写进 state 的宽度：小于 1px 的差异一律视为没变。 */
+    let applied = -1
+    /** 已排队的帧句柄；非 0 表示这一帧已经排过，不再重复排队。 */
+    let frame = 0
+    const apply = () => {
+      frame = 0
+      const width = Math.round(host.clientWidth)
+      if (width <= 0 || Math.abs(width - applied) < 1) return
+      applied = width
+      setViewportWidth(width)
+    }
+    const schedule = () => {
+      if (frame !== 0) return
+      frame = requestAnimationFrame(apply)
+    }
+    // 首帧同步量一次：等比缩放的初值不能等到下一帧。
+    const initial = Math.round(host.clientWidth)
+    if (initial > 0) {
+      applied = initial
+      setViewportWidth(initial)
+    }
+    const observer = new ResizeObserver(schedule)
     observer.observe(host)
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      if (frame !== 0) cancelAnimationFrame(frame)
+    }
   }, [])
 
   // 三列排开至少 minWidth：容器更窄（手机竖屏）时整体等比缩下来，不出现横向滚动。
   const stageWidth = Math.max(metrics.minWidth, viewportWidth)
-  const scale = viewportWidth > 0 ? Math.min(1, viewportWidth / stageWidth) : 1
+  // 量化到 0.001：比这更细的宽度抖动不该让 scale 连续变化，否则外层高度跟着抖，
+  // 滚动条反复出现/消失又把宽度推回来——反馈环的另一半就在这里。
+  const scale =
+    viewportWidth > 0 ? Math.min(1, Math.floor((viewportWidth / stageWidth) * 1000) / 1000) : 1
 
   const layout = useMemo(
     () =>
@@ -579,7 +765,7 @@ export function RoutingStage(props: RoutingStageProps) {
         width: stageWidth,
         height: stageHeight,
         agentCount: view.agents.length,
-        seatCount: view.seats.length,
+        seatProviders: view.seats.map((seat) => seat.provider),
         compact,
       }),
     [stageWidth, stageHeight, view.agents.length, view.seats.length, compact],
@@ -611,7 +797,6 @@ export function RoutingStage(props: RoutingStageProps) {
   const liveCount = useMemo(() => view.trips.filter((trip) => !trip.done).length, [view.trips])
 
   // ---- 逐帧动画：光点 --------------------------------------------------------
-  const dotRefs = useRef(new Map<number, SVGCircleElement>())
   /** 每条请求的“表演时间轴”（事件驱动，见 ./motion.ts 的 advanceDot）。 */
   const dotStatesRef = useRef(new Map<number, ReturnType<typeof advanceDot>>())
   /** 已经离开数据窗口、但动画还没播完的请求：一个点代表一条请求，不许中途删掉。 */
@@ -619,9 +804,9 @@ export function RoutingStage(props: RoutingStageProps) {
   /** 上一帧数据里的请求（用在被挤出窗口时留一份给 ghost）。 */
   const knownRef = useRef(new Map<number, KnownTrip>())
   const [ghostVersion, bumpGhosts] = useReducer((value: number) => value + 1, 0)
-  /** 连线元素：点还在飞的时候，要把它的线保持在亮起/实线状态。 */
-  const agentWireRefs = useRef(new Map<number, SVGPathElement>())
-  const seatWireRefs = useRef(new Map<number, SVGPathElement>())
+  /** 候选列：幽灵/尝试按稳定键找线，不按旧视图里的列位置。 */
+  const seatsRef = useRef(view.seats)
+  seatsRef.current = view.seats
   /** 最近一次渲染算出的“静态”连线状态（没有动画叠加时的样子）。 */
   const wiringRef = useRef(wiring)
   wiringRef.current = wiring
@@ -684,20 +869,21 @@ export function RoutingStage(props: RoutingStageProps) {
     }
 
     /** 画一个光点，并把这一帧的时间轴描述返回给连线的处理逻辑。 */
-    const paint = (trip: TripView, nowMs: number): TripFrame => {
+    const paint = (trip: TripView, nowMs: number, agentKey: string | null): TripFrame => {
       const frame = frameForTrip(trip, nowMs)
-      const dot = dotRefs.current.get(trip.routeId)
+      const dot = dotRegistry.get(trip.routeId)
       if (!dot) return frame
       if (!frame.visible) {
-        dot.setAttribute('visibility', 'hidden')
+        // 挪到舞台外而不是 display:none：visibility 会让位图每帧重建。
+        dot.style.transform = 'translate(-9999px,-9999px)'
         return frame
       }
-      const point = pointForFrame(frame, layoutRef.current, trip.agentIndex)
+      const seatIndex = frame.seatIndex ?? -1
+      const seatKey = seatIndex < 0 ? null : (seatsRef.current[seatIndex]?.key ?? null)
+      const point = pointForFrame(frame, layoutRef.current.hub, agentKey, seatKey)
       const returning = frame.phase === 'back' || frame.phase === 'home'
       const failed = returning && trip.attempts[frame.attemptIndex]?.ok === false
-      dot.setAttribute('cx', point.x.toFixed(2))
-      dot.setAttribute('cy', point.y.toFixed(2))
-      dot.setAttribute('visibility', 'visible')
+      dot.style.transform = `translate(${point.x.toFixed(2)}px,${point.y.toFixed(2)}px)`
       dot.setAttribute('data-held', frame.phase === 'held' ? 'true' : 'false')
       dot.setAttribute('data-return', returning ? 'true' : 'false')
       dot.setAttribute('data-failed', failed ? 'true' : 'false')
@@ -713,36 +899,37 @@ export function RoutingStage(props: RoutingStageProps) {
      */
     const wireStateFor = (done: boolean): WireState => (done ? 'lit' : 'live')
 
-    const mergeWire = (map: Map<number, WireState>, index: number, next: WireState): void => {
-      const current = map.get(index)
-      if (current === undefined || WIRE_RANK[next] > WIRE_RANK[current]) map.set(index, next)
+    const mergeWire = (map: Map<string, WireState>, key: string, next: WireState): void => {
+      const current = map.get(key)
+      if (current === undefined || WIRE_RANK[next] > WIRE_RANK[current]) map.set(key, next)
     }
 
     const applyWires = (
-      agentAnimated: Map<number, WireState>,
-      seatAnimated: Map<number, WireState>,
+      agentAnimated: Map<string, WireState>,
+      seatAnimated: Map<string, WireState>,
     ): void => {
       const base = wiringRef.current
-      const write = (element: SVGPathElement | undefined, state: WireState): void => {
-        if (!element) return
-        if (element.getAttribute('data-state') !== state) element.setAttribute('data-state', state)
+      const write = (edgeId: string, state: WireState): void => {
+        const path = wirePaths.get(edgeId)
+        if (!path) return
+        if (path.getAttribute('data-state') !== state) path.setAttribute('data-state', state)
       }
-      for (let index = 0; index < base.agentStates.length; index += 1) {
+      view.agents.forEach((agent, index) => {
         const baseState = base.agentStates[index] ?? 'idle'
-        const animated = agentAnimated.get(index)
+        const animated = agentAnimated.get(agent.key)
         write(
-          agentWireRefs.current.get(index),
+          `aw:${agent.key}`,
           animated === undefined ? baseState : mergeState(baseState, animated),
         )
-      }
-      for (let index = 0; index < base.seatStates.length; index += 1) {
+      })
+      view.seats.forEach((seat, index) => {
         const baseState = base.seatStates[index] ?? 'rest'
-        const animated = seatAnimated.get(index)
+        const animated = seatAnimated.get(seat.key)
         write(
-          seatWireRefs.current.get(index),
+          `sw:${seat.key}`,
           animated === undefined ? baseState : mergeState(baseState, animated),
         )
-      }
+      })
     }
 
     /** 清理：离开画面的请求不再保留它的动画状态。 */
@@ -756,8 +943,8 @@ export function RoutingStage(props: RoutingStageProps) {
 
     /** 一张画面对：每个点在哪儿 + 每根线该亮成什么。 */
     const renderFrame = (nowMs: number): void => {
-      const agents = new Map<number, WireState>()
-      const seats = new Map<number, WireState>()
+      const agents = new Map<string, WireState>()
+      const seats = new Map<string, WireState>()
       let ghostsChanged = expireGhosts(ghostsRef.current, nowMs)
       // 幽灵的 agentIndex 是旧视图里的列位置，不能直接拿来点线：按稳定键查当前位置。
       const agentIndexByKey = new Map(
@@ -765,30 +952,37 @@ export function RoutingStage(props: RoutingStageProps) {
       )
       // 数据窗口里 + 已经离开、但动画还没播完的请求：一个点代表一条请求。
       const trips: Array<TripView> = [...tripsRef.current]
-      const agentIndexOf = new Map<number, number>()
-      for (const trip of trips) agentIndexOf.set(trip.routeId, trip.agentIndex)
+      // 幽灵画的是它自己那条线（按稳定键），不是它离开时在视图里的列位置。
+      const agentKeyOfTrip = new Map<number, string | null>()
+      for (const trip of trips) {
+        agentKeyOfTrip.set(trip.routeId, agentsRef.current[trip.agentIndex]?.key ?? null)
+      }
+      const present = new Set<number>(agentKeyOfTrip.keys())
       for (const ghost of ghostsRef.current.values()) {
         // 数据已经把它交还回来了（同步 effect 还没跑）：别画两遍。
-        if (agentIndexOf.has(ghost.trip.routeId)) continue
-        const index = agentIndexByKey.get(ghost.agentKey)
+        if (present.has(ghost.trip.routeId)) continue
         trips.push(ghost.trip)
-        agentIndexOf.set(ghost.trip.routeId, index ?? -1)
+        // 智能体已经不在舞台上：没有可以点亮的线，别点到别人身上。
+        agentKeyOfTrip.set(
+          ghost.trip.routeId,
+          agentIndexByKey.has(ghost.agentKey) ? ghost.agentKey : null,
+        )
       }
       for (const trip of trips) {
         const animated = animatedTripFor(trip, nowMs)
-        const frame = paint(animated, nowMs)
+        const agentKey = agentKeyOfTrip.get(trip.routeId) ?? null
+        const frame = paint(animated, nowMs, agentKey)
         if (!frame.visible) {
           // 播完（或本来就没有动画）的 ghost 交还；数据窗口里的请求由数据决定去留。
           if (ghostsRef.current.delete(trip.routeId)) ghostsChanged = true
           continue
         }
         const state = wireStateFor(trip.done)
-        const agentIndex = agentIndexOf.get(trip.routeId) ?? trip.agentIndex
-        // 智能体已经不在舞台上（-1）：没有可以点亮的线，别点到别人身上。
-        if (agentIndex >= 0) mergeWire(agents, agentIndex, state)
+        if (agentKey !== null) mergeWire(agents, agentKey, state)
         for (const attempt of trip.attempts) {
           if (attempt.seatIndex < 0) continue
-          mergeWire(seats, attempt.seatIndex, state)
+          const seatKey = seatsRef.current[attempt.seatIndex]?.key
+          if (seatKey !== undefined) mergeWire(seats, seatKey, state)
         }
       }
       applyWires(agents, seats)
@@ -810,27 +1004,142 @@ export function RoutingStage(props: RoutingStageProps) {
     return () => cancelAnimationFrame(handle)
   }, [reduced, layout])
 
-  /** 同一个渠道（provider）的候选卡片归成一组：外面一个方框括起来并标注渠道名。 */
-  const seatGroups = useMemo(() => {
-    const runs: Array<{ key: string; label: string; from: number; to: number }> = []
-    view.seats.forEach((seat, index) => {
-      const last = runs[runs.length - 1]
-      if (last !== undefined && last.key === seat.provider) {
-        last.to = index
-      } else {
-        runs.push({ key: seat.provider, label: seat.name, from: index, to: index })
-      }
+  /** 节点/边的结构缓存：轮询每 1.2 秒重建一次表，只有内容真变了才换引用（见 reuseStable）。 */
+  const nodesCache = useRef<{ list: Array<StageNode>; byId: Map<string, StageNode> }>({
+    list: [],
+    byId: new Map(),
+  })
+  const edgesCache = useRef<{ list: Array<StageEdge>; byId: Map<string, StageEdge> }>({
+    list: [],
+    byId: new Map(),
+  })
+
+  /** 舞台节点：三列卡片 + 每个正在播放的光点。位置全部来自 layoutStage 的纯坐标。 */
+  const nodes = useMemo<Array<StageNode>>(() => {
+    const list: Array<StageNode> = []
+    view.agents.forEach((agent, index) => {
+      const box = layout.agents[index]
+      if (!box) return
+      list.push({
+        id: `agent:${agent.key}`,
+        type: 'agent',
+        position: { x: box.x, y: box.y },
+        // RF 用节点尺寸决定首帧的 visibility：给出 initial* 才不会闪一下空白。
+        style: { width: box.width, height: box.height },
+        initialWidth: box.width,
+        initialHeight: box.height,
+        zIndex: 2,
+        draggable: false,
+        selectable: false,
+        data: {
+          label: agent.label,
+          hue: agent.hue,
+          model: latestModelForAgent(view, agent.key),
+          active: activeAgents.has(index),
+          masked,
+          compact,
+        },
+      })
     })
-    return runs
-  }, [view.seats])
+    list.push({
+      id: 'hub',
+      type: 'hub',
+      position: { x: layout.hub.x, y: layout.hub.y },
+      style: { width: layout.hub.width, height: layout.hub.height },
+      initialWidth: layout.hub.width,
+      initialHeight: layout.hub.height,
+      zIndex: 2,
+      draggable: false,
+      selectable: false,
+      data: { enabled: connected && view.mine, count: liveCount, compact },
+    })
+    view.seats.forEach((seat, index) => {
+      const box = layout.seats[index]
+      if (!box) return
+      const status = seatStatus(focus, index, wiring.heldSeats.has(index))
+      list.push({
+        id: `seat:${seat.key}`,
+        type: 'seat',
+        position: { x: box.x, y: box.y },
+        style: { width: box.width, height: box.height },
+        initialWidth: box.width,
+        initialHeight: box.height,
+        zIndex: 2,
+        draggable: false,
+        selectable: false,
+        data: {
+          seat,
+          state: wiring.seatStates[index] ?? 'rest',
+          hue: agentHueForSeat(view, seat.key, hueOfAgent),
+          held: wiring.heldSeats.has(index),
+          tone: status?.tone ?? 'idle',
+          status: status?.label ?? null,
+          rank: rankBySeat.get(index) ?? null,
+          nowMs,
+          masked,
+          compact,
+        },
+      })
+    })
+    return reuseStable(nodesCache, list, sameStageNode)
+    // 光点不在这个表里：它们挂在舞台层（RF 之外），不参与任何尺寸测量（见 RoutingStage 的返回）。
+  }, [layout, view, wiring, activeAgents, liveCount, connected, masked, compact, nowMs, focus, hueOfAgent, rankBySeat])
+
+  /** 连线：智能体 -> 网关 -> 候选卡片，状态仍由 computeWiring 决定。 */
+  const edges = useMemo<Array<StageEdge>>(() => {
+    const list: Array<StageEdge> = []
+    view.agents.forEach((agent, index) => {
+      list.push({
+        id: `aw:${agent.key}`,
+        type: 'route-wire',
+        source: `agent:${agent.key}`,
+        sourceHandle: 'out',
+        target: 'hub',
+        targetHandle: 'in',
+        selectable: false,
+        focusable: false,
+        data: { state: wiring.agentStates[index] ?? 'idle', hue: agent.hue },
+      })
+    })
+    view.seats.forEach((seat, index) => {
+      list.push({
+        id: `sw:${seat.key}`,
+        type: 'route-wire',
+        source: 'hub',
+        sourceHandle: 'out',
+        target: `seat:${seat.key}`,
+        targetHandle: 'in',
+        selectable: false,
+        focusable: false,
+        data: { state: wiring.seatStates[index] ?? 'rest', hue: agentHueForSeat(view, seat.key, hueOfAgent) },
+      })
+    })
+    return reuseStable(edgesCache, list, sameStageEdge)
+  }, [view.agents, view.seats, wiring, hueOfAgent])
+
+  /**
+   * 光点挂在舞台层（React Flow 之外）。
+   *
+   * 它们的位置由逐帧动画直接写 style.transform，本来就不需要 RF 的坐标系统；而作为 RF
+   * 节点时，每个光点都会被 RF 的 ResizeObserver 观察一次、每轮轮询还要重新观察——10 个
+   * 高频节点，纯粹是给那个回路加燃料。放在舞台上，它们完全不参与尺寸测量。
+   */
+  const dotPoints = dotTrips.map((trip) => (
+    <DotNode
+      key={trip.routeId}
+      routeId={trip.routeId}
+      hue={view.agents[trip.agentIndex]?.hue ?? 'currentColor'}
+    />
+  ))
 
   const seats = view.seats
   const agents = view.agents
 
   return (
     <div ref={containerRef} className="overflow-hidden">
-      {/* 窄屏整体等比缩到容器宽度，不出现横向滚动；宽屏 scale = 1。 */}
-      <div style={{ height: stageHeight * scale }}>
+      {/* 窄屏整体等比缩到容器宽度，不出现横向滚动；宽屏 scale = 1。
+          高度向上取整：小数高度在部分浏览器下会让滚动条反复增减，反过来改容器宽度。 */}
+      <div style={{ height: Math.ceil(stageHeight * scale) }}>
         <div
           data-slot="routing-stage"
           role="img"
@@ -843,146 +1152,54 @@ export function RoutingStage(props: RoutingStageProps) {
             transformOrigin: 'top left',
           }}
         >
-        <svg
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 size-full"
-          viewBox={`0 0 ${Math.max(layout.width, 1)} ${Math.max(layout.height, 1)}`}
-          preserveAspectRatio="none"
-        >
-          {agents.map((agent, index) => {
-            const box = layout.agents[index]
-            if (!box) return null
+        {/* 渠道分组框画在 React Flow 之下、连线之后面：它只是版面的括注。 */}
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-0">
+          {layout.groups.map((group) => {
+            const count = group.to - group.from + 1
+            const label = view.seats[group.from]?.name ?? group.provider
             return (
-              <path
-                key={`aw-${agent.key}`}
-                ref={(element) => {
-                  if (element) agentWireRefs.current.set(index, element)
-                  else agentWireRefs.current.delete(index)
-                }}
-                className="route-wire"
-                data-state={wiring.agentStates[index] ?? 'idle'}
-                d={layout.agentWire(index).d}
-                style={{ '--agent': agent.hue } as CSSProperties}
-              />
+              <div
+                key={`seat-group-${group.provider}-${group.from}`}
+                data-slot="seat-group"
+                className="border-border/60 absolute rounded-xl border"
+                style={{ left: group.box.x, top: group.box.y, width: group.box.width, height: group.box.height }}
+              >
+                <span className="bg-card text-muted-foreground absolute -top-2 left-2 max-w-[calc(100%-12px)] truncate rounded px-1 text-[10px] leading-4">
+                  {label}
+                  {count > 1 ? ` · ${count} 个账号` : ''}
+                </span>
+              </div>
             )
           })}
-          {seats.map((seat, index) => {
-            const box = layout.seats[index]
-            if (!box) return null
-            const hue = agentHueForSeat(view, seat.key, hueOfAgent)
-            return (
-              <path
-                key={`sw-${seat.key}`}
-                ref={(element) => {
-                  if (element) seatWireRefs.current.set(index, element)
-                  else seatWireRefs.current.delete(index)
-                }}
-                className="route-wire"
-                data-state={wiring.seatStates[index] ?? 'rest'}
-                d={layout.seatWire(index).d}
-                style={hue ? ({ '--agent': hue } as CSSProperties) : undefined}
-              />
-            )
-          })}
-        </svg>
+        </div>
 
-        {/* 光点画在连线之上、节点卡片之下：穿过网关时被卡片挡住，不会浮在卡片上。 */}
-        <svg
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 size-full"
-          viewBox={`0 0 ${Math.max(layout.width, 1)} ${Math.max(layout.height, 1)}`}
-          preserveAspectRatio="none"
-        >
-          {dotTrips.map((trip) => {
-            const hue = view.agents[trip.agentIndex]?.hue ?? 'currentColor'
-            return (
-              <g key={`trip-${trip.routeId}`} style={{ '--agent': hue } as CSSProperties}>
-                <circle
-                  ref={(element) => {
-                    if (element) dotRefs.current.set(trip.routeId, element)
-                    else dotRefs.current.delete(trip.routeId)
-                  }}
-                  className="route-pkt"
-                  data-route={trip.routeId}
-                  r={4.5}
-                  visibility="hidden"
-                />
-              </g>
-            )
-          })}
-        </svg>
+        {/* 光点层：在 RF 之下、分组框之上，和之前作为 RF 节点时一样被卡片挡住。 */}
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-[5]">
+          {dotPoints}
+        </div>
 
-        {/* 渠道分组框：同一个 provider 的候选卡片用一条框括起来，左上角标渠道名。 */}
-        {seatGroups.map((group) => {
-          const first = layout.seats[group.from]
-          const last = layout.seats[group.to]
-          if (first === undefined || last === undefined) return null
-          const count = group.to - group.from + 1
-          return (
-            <div
-              key={`seat-group-${group.key}`}
-              data-slot="seat-group"
-              className="pointer-events-none absolute rounded-xl border border-border/60"
-              style={{
-                left: first.x - GROUP_PAD,
-                top: first.y - GROUP_PAD,
-                width: first.width + GROUP_PAD * 2,
-                height: last.y + last.height - first.y + GROUP_PAD * 2,
-              }}
-            >
-              <span className="bg-card text-muted-foreground absolute -top-2 left-2 max-w-[calc(100%-12px)] truncate rounded px-1 text-[10px] leading-4">
-                {group.label}
-                {count > 1 ? ` · ${count} 个账号` : ''}
-              </span>
-            </div>
-          )
-        })}
-
-        {agents.map((agent, index) => {
-          const box = layout.agents[index]
-          if (!box) return null
-          const model = latestModelForAgent(view, agent.key)
-          return (
-            <AgentNode
-              key={`agent-${agent.key}`}
-              box={box}
-              agent={agent}
-              model={model}
-              active={activeAgents.has(index)}
-              masked={masked}
-              compact={compact}
-            />
-          )
-        })}
-
-        <HubNode
-          box={layout.hub}
-          enabled={connected && view.mine}
-          count={liveCount}
-          compact={compact}
+        <ReactFlow
+          className="z-10"
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={NODE_TYPES}
+          edgeTypes={EDGE_TYPES}
+          defaultViewport={{ x: 0, y: 0, zoom: 1 }}
+          fitView={false}
+          minZoom={1}
+          maxZoom={1}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          elementsSelectable={false}
+          panOnDrag={false}
+          zoomOnScroll={false}
+          zoomOnPinch={false}
+          zoomOnDoubleClick={false}
+          preventScrolling={false}
+          onNodesChange={NOOP_NODES}
+          onEdgesChange={NOOP_EDGES}
+          style={{ width: stageWidth, height: stageHeight }}
         />
-
-        {seats.map((seat, index) => {
-          const box = layout.seats[index]
-          if (!box) return null
-          const status = seatStatus(focus, index, wiring.heldSeats.has(index))
-          return (
-            <SeatNode
-              key={`seat-${seat.key}`}
-              box={box}
-              seat={seat}
-              state={wiring.seatStates[index] ?? 'rest'}
-              hue={agentHueForSeat(view, seat.key, hueOfAgent)}
-              held={wiring.heldSeats.has(index)}
-              tone={status?.tone ?? 'idle'}
-              status={status?.label ?? null}
-              rank={rankBySeat.get(index) ?? null}
-              nowMs={nowMs}
-              masked={masked}
-              compact={compact}
-            />
-          )
-        })}
         </div>
       </div>
     </div>
@@ -1054,27 +1271,67 @@ function latestModelForAgent(view: RoutingView, agentKey: string): string | null
   return model
 }
 
-function boxStyle(box: Box): CSSProperties {
-  return {
-    position: 'absolute',
-    left: box.x,
-    top: box.y,
-    width: box.width,
-    height: box.height,
-  }
+/**
+ * 连线：路径由 RF 算好交给 getBezierPath，状态由 data 决定；逐帧动画按 id 找 <path>。
+ *
+ * 直接写裸 <path> 而不是 <BaseEdge>：这里只需要一条线，而且必须拿到它自己的 DOM
+ * 引用（动画按弧长取点）。BaseEdge 的内部 <path> 不转发 ref。
+ */
+function RouteWire(props: EdgeProps<StageEdge>) {
+  const { id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data } = props
+  const [path] = getBezierPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition })
+  const state = data?.state ?? 'rest'
+  const hue = data?.hue ?? null
+  return (
+    <path
+      id={id}
+      ref={(element: SVGPathElement | null) => {
+        if (element) wirePaths.set(id, element)
+        else wirePaths.delete(id)
+      }}
+      // 只挂自己的类，不用 react-flow__edge-path：@xyflow 的样式整体在
+      // @layer xyflow 里，而图层顺序排在 tailwind 的 utilities 之后，
+      // 那条默认描边会盖掉 .route-wire 的三态颜色。
+      className="route-wire"
+      data-state={state}
+      d={path}
+      fill="none"
+      style={hue === null ? undefined : ({ '--agent': hue } as CSSProperties)}
+    />
+  )
+}
+
+/** 光点：位置每帧由动画循环写 transform，这里只负责挂一个可被点名的元素。 */
+function DotNode(props: { routeId: number; hue: string }) {
+  const { routeId, hue } = props
+  const ref = useRef<HTMLDivElement | null>(null)
+  useLayoutEffect(() => {
+    const element = ref.current
+    if (!element || !Number.isFinite(routeId)) return
+    dotRegistry.set(routeId, element)
+    return () => {
+      dotRegistry.delete(routeId)
+    }
+  }, [routeId])
+  return (
+    <div
+      ref={ref}
+      className="route-pkt"
+      data-route={routeId}
+      style={{
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        transform: 'translate(-9999px,-9999px)',
+        '--agent': hue,
+      } as CSSProperties}
+    />
+  )
 }
 
 /** 左侧：发起请求的智能体。 */
-export function AgentNode(props: NodeProps & {
-  agent: AgentView
-  model: string | null
-  active: boolean
-  /** 客户端名字默认打码：账户与客户端在页面上都只剩 ***。 */
-  masked?: boolean
-  /** 窄屏：卡片列让出宽度，这里只剩一行小字。 */
-  compact?: boolean
-}) {
-  const { box, agent, model, active, masked = true, compact = false } = props
+export function AgentNode(props: NodeProps<AgentFlowNode>) {
+  const { label, hue, model, active, masked, compact } = props.data
   // 窄屏用去了厂商前缀的短名；宽屏放得下，照上游原样显示。
   const modelLabel = model === null ? null : compact ? compactModelLabel(model) : bareModel(model)
   return (
@@ -1082,26 +1339,26 @@ export function AgentNode(props: NodeProps & {
       data-slot="agent-node"
       data-active={active ? 'true' : 'false'}
       className={cn(
-        'flex flex-col items-center justify-center rounded-xl border bg-card text-center transition-colors duration-300',
+        'size-full flex flex-col items-center justify-center rounded-xl border bg-card text-center transition-colors duration-300',
         compact ? 'gap-0 px-1' : 'gap-0.5 px-2',
         active ? 'border-foreground/40 shadow-sm' : 'border-border',
       )}
-      style={boxStyle(box)}
     >
+      <Handle type="source" position={Position.Right} id="out" />
       <span
         aria-hidden="true"
         className={cn('rounded-full', compact ? 'mb-0 size-1.5' : 'mb-0.5 size-1.5')}
-        style={{ backgroundColor: agent.hue }}
+        style={{ backgroundColor: hue }}
       />
       <b
-        title={masked ? undefined : agent.label}
+        title={masked ? undefined : label}
         className={cn(
           'max-w-full truncate font-semibold',
           compact ? 'text-[10px] leading-4' : 'text-xs',
           masked && 'blur-[2.5px] select-none',
         )}
       >
-        {agent.label}
+        {label}
       </b>
       <small
         title={model ?? undefined}
@@ -1117,15 +1374,16 @@ export function AgentNode(props: NodeProps & {
 }
 
 /** 中间：把请求分发出去的网关，和上游页面一样给出“已启用/待命”的状态。 */
-export function HubNode(props: NodeProps & { enabled: boolean; count: number; compact?: boolean }) {
-  const { box, enabled, count, compact = false } = props
+export function HubNode(props: NodeProps<HubFlowNode>) {
+  const { enabled, count, compact } = props.data
   return (
     <div
       data-slot="hub-node"
       data-enabled={enabled ? 'true' : 'false'}
-      className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-foreground/30 bg-card text-center shadow-sm"
-      style={boxStyle(box)}
+      className="size-full flex flex-col items-center justify-center gap-1 rounded-2xl border border-foreground/30 bg-card text-center shadow-sm"
     >
+      <Handle type="target" position={Position.Left} id="in" />
+      <Handle type="source" position={Position.Right} id="out" />
       <Waypoints aria-hidden="true" className={compact ? 'size-3.5 text-foreground' : 'size-5 text-foreground'} />
       <b className={compact ? 'text-[10px] leading-4 font-semibold' : 'text-xs font-semibold'}>网关</b>
       {compact ? (
@@ -1174,35 +1432,8 @@ function allowanceLine(seat: SeatView, nowMs: number): string | null {
 }
 
 /** 右侧：一次请求可能落到的候选位置（provider、它的 key 或账号）。 */
-export function SeatNode(props: NodeProps & {
-  seat: SeatView
-  state: 'idle' | 'live' | 'lit' | 'rest'
-  hue: string | null
-  held: boolean
-  tone: SeatTone
-  /** 这次路由对它做了什么：回答中… / 回答了这个请求 / 失败；没用到时为 null。 */
-  status: string | null
-  /** 在最新那条请求的候选顺序里排第几（1 起）；没排上就不显示。 */
-  rank: number | null
-  /** 服务端时钟（毫秒）；0 表示还没挂载，不画相对时间。 */
-  nowMs: number
-  masked?: boolean
-  /** 窄屏卡片：方案标签挪到第一行，模型与额度各占一行。 */
-  compact?: boolean
-}) {
-  const {
-    box,
-    seat,
-    state,
-    hue,
-    held,
-    tone,
-    status,
-    rank,
-    nowMs,
-    masked = true,
-    compact = false,
-  } = props
+export function SeatNode(props: NodeProps<SeatFlowNode>) {
+  const { seat, state, hue, held, tone, status, rank, nowMs, masked, compact } = props.data
   // 账号身份在服务端就已经换成等字数星号；渠道名是明文（分组标题要看得出渠道）。
   const identity = seat.who ?? seat.name
   const blurIdentity = masked && seat.who !== null
@@ -1262,18 +1493,18 @@ export function SeatNode(props: NodeProps & {
       data-tone={tone}
       data-identity={masked ? 'masked' : 'revealed'}
       className={cn(
-        'flex flex-col justify-center gap-0.5 rounded-lg border bg-card transition-colors duration-300',
+        'size-full flex flex-col justify-center gap-0.5 rounded-lg border bg-card transition-colors duration-300',
         compact ? 'px-2 pt-1.5 pb-2.5' : 'px-2.5 pt-1.5 pb-2.5',
         state === 'rest' && 'border-dashed opacity-70',
         state === 'live' && 'border-foreground/40',
       )}
       style={{
-        ...boxStyle(box),
         ...(hue ? ({ '--agent': hue } as CSSProperties) : null),
         // “正在被回答”只换边框颜色，不加粗、不加光圈：边框还是 1px，视觉上不跳。
         ...(held && hue ? { borderColor: hue } : null),
       }}
     >
+      <Handle type="target" position={Position.Left} id="in" />
       <div className="flex min-w-0 items-baseline gap-1.5">
         {rankBadge}
         {identityText}
