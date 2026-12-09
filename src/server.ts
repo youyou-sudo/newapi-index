@@ -3,6 +3,7 @@ import { Elysia } from 'elysia'
 import { dashboardApi } from './api/dashboard'
 import { routingApi } from './api/routing'
 import { tempImageApi } from './api/temp-image'
+import { frameAncestorsCsp, isTopLevelDocumentRequest, resolveIframePolicy } from './lib/embed-policy'
 import { startTempImageSweeper } from './server/temp-image.server'
 
 /**
@@ -64,6 +65,22 @@ function withNavigationDataCacheControl(response: Response): Response {
   headers.set('cache-control', NAVIGATION_DATA_CACHE_CONTROL)
   // cache-tag 只对共享缓存有意义，no-store 下留着只会误导排查。
   headers.delete('cache-tag')
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
+}
+
+/**
+ * 给文档响应加 `frame-ancestors`：只允许一个父域用 iframe 嵌。
+ *
+ * 写法与上面那支一致（`new Headers` + `new Response(body)` 原样搬运状态码与 body），
+ * 所以 ISR 的 cache-control / ETag 不会被覆盖；SPA 数据不是 text/html，根本走不到这里。
+ */
+function withFrameAncestors(response: Response, allowedOrigin: string): Response {
+  const headers = new Headers(response.headers)
+  headers.set('content-security-policy', frameAncestorsCsp(allowedOrigin))
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -157,14 +174,36 @@ const app = new Elysia()
  * “先注册的在外层”组合，所以这里拿到的是已剥标记的请求——判断只看响应类型。
  */
 app.wrap((fetch) => async (request, ...rest) => {
+  // 展示策略也只能挂在这一层，理由同上：furin 的页面响应走自己的链路，父实例的生命周期
+  // 钩子改不到它。每个请求只读一次环境变量，跳转与 CSP 用同一份快照，免得两次读取之间
+  // 环境变化导致“该跳走的请求反而拿到了 CSP”。
+  const policy = resolveIframePolicy()
+  // 不是 iframe 里的展示（顶层文档导航）就 302 到指定域名。必须发生在 fetch 之前：
+  // 跳走之后没人会看的那次 ISR 再生成会把整页 loader 和上游请求白跑一遍。
+  // 判定用 Sec-Fetch-Dest 而不是客户端脚本：脚本要等 HTML 落地才开始跑，那时整页已经
+  // 渲染完、跳转也拦不住闪一下；Fetch Metadata 在请求头上就能分开“顶层文档导航 / iframe
+  // 内导航 / SPA 数据 / WebSocket 握手”，所以 ?_furin=data 与 /_furin/events 的 ws 升级
+  // 不会被误跳。dev 下两条规则都不生效：本地直接开 localhost 调试不能被跳去生产域名。
+  if (policy.redirectUrl && isTopLevelDocumentRequest(request)) {
+    return new Response(null, {
+      status: 302,
+      headers: { location: policy.redirectUrl, 'cache-control': 'no-store' },
+    })
+  }
   const response = await fetch(request, ...rest)
   // WebSocket 升级成功时 Elysia 的 ws 路由把连接交给 server.upgrade 之后不返回 Response
   // （dev 下 /_furin/events 就是 ws 路由），这里必须原样放行 undefined；否则读
   // response.headers 会抛 TypeError，Bun 在已升级的连接上没机会回 500，直接带崩进程。
   if (!(response instanceof Response)) return response
-  return isNavigationDataResponse(response)
+  const withCacheControl = isNavigationDataResponse(response)
     ? withNavigationDataCacheControl(response)
     : response
+  // 只给文档加 CSP（navigation data 是 ndjson，不是 html，不会被误加）；两条分支互相
+  // 独立，同时命中时先改缓存头、再在它的结果上加 CSP，谁也不覆盖谁。
+  const contentType = withCacheControl.headers.get('content-type') ?? ''
+  return policy.allowedOrigin && contentType.includes('text/html')
+    ? withFrameAncestors(withCacheControl, policy.allowedOrigin)
+    : withCacheControl
 })
 
 /**

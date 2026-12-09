@@ -159,6 +159,17 @@ hero 文案后的「唔……就决定是你啦！」按钮会整页跳出 sandb
 
 所以它是**运行时变量**：同一个镜像 / 二进制可以部署多份，各自用不同的环境变量指向不同的 new-api，不需要重新构建。页面是 ISR 缓存，最多 60 秒后的下一次再生成会读到新值，进程重启则立即生效。
 
+### 展示范围：只允许 iframe、只认一个父域
+
+两条规则都在 `src/server.ts` 的 `app.wrap()` 最外层执行（与 SPA 数据的 no-store 同一层，理由相同：furin 的页面响应走自己的链路，父实例的生命周期钩子改不到它），判定逻辑在 `src/lib/embed-policy.ts`：
+
+- **`IFRAME_REDIRECT_URL`（只允许 iframe 展示）**：请求是顶层文档导航（`GET` + `Sec-Fetch-Dest: document` + `Accept` 含 `text/html`）时，直接 302 到该地址，并带 `cache-control: no-store`；留空不跳转。跳转发生在 `fetch` 之前，所以被跳走的请求不会白跑一次 ISR 再生成与上游读取。`?_furin=data`（SPA 数据）与 `/_furin/events` 的 WebSocket 升级不是文档导航，不会被误跳。
+- **`IFRAME_ALLOWED_ORIGIN`（只认一个父域）**：文档响应（`content-type` 含 `text/html`）加 `Content-Security-Policy: frame-ancestors <该源>`；留空不加这个头，谁都能嵌。其余响应（`/feed/*`、SPA 数据、静态资源）不受影响，ISR 的 `Cache-Control` / `ETag` 也不会被覆盖。
+- **dev（`bun run dev`，即 `NODE_ENV` 不是 `production`）两条规则自动关闭**：本地直接开 `http://localhost:3000` 调试不能被跳去生产域名，也不能被 CSP 挡住。
+- **依赖 Fetch Metadata**：跳转靠请求头 `Sec-Fetch-Dest` 判定，不发这个头的客户端（老浏览器、部分 HTTP 客户端/爬虫）不会被跳转，永远拿到页面本身；CSP 白名单不依赖请求头，照样生效。
+- **父域不在白名单时 iframe 表现为空白**：拦截发生在浏览器侧，页面根本没被执行，所以页面内无法给出任何提示。排查时看 DevTools 控制台那句 `Refused to frame ... because an ancestor violates the following Content Security Policy directive`，并核对 `IFRAME_ALLOWED_ORIGIN` 写的是**带协议**的源（`https://newapi.example.com`，不带路径、不带末尾斜杠）。
+- **这是运行时变量**：每次请求现读环境变量，同一个镜像 / 二进制可以部署多份，各自指向不同的跳转域名与父域，不需要重新构建。
+
 ### 需要放开的服务器侧设置（已内置）
 
 - `src/server.ts` 的 Elysia `onRequest` 统一处理跨源：`OPTIONS` 预检直接回 204（不回落到 SSR/loader），其余带 `Origin` 的请求补 `Access-Control-Allow-Origin: *`；
@@ -175,6 +186,7 @@ hero 文案后的「唔……就决定是你啦！」按钮会整页跳出 sandb
 - new-api 在「主题已是 system 且系统主题未变」时不会重发消息；页面在此期间跟随系统，不影响显示。
 - 父页只下发明暗与语言，不下发字体/圆角/预设等个性化令牌（new-api #7123 仍建议增加 ready/ack），所以本页字体固定为系统字体，与 new-api 的默认字体一致；宿主把字体轴切成 Sans / serif 时无法跟随。
 - iframe 内 `fetch` 均为跨源：需要 cookie/session 的接口必须改成 token/Bearer（本项目余额接口与网关读取都在服务端，不受影响）。
+- 不发送 Fetch Metadata（`Sec-Fetch-Dest`）的老浏览器上，「仅 iframe 展示」的跳转不会生效，页面会照常打开；CSP 白名单（`IFRAME_ALLOWED_ORIGIN`）不依赖请求头，仍然有效。
 
 ## 渲染模式与缓存
 
@@ -420,6 +432,8 @@ Bun 会自动加载 `.env`、`.env.local`、`.env.production` 等文件；平台
 | `GATEWAY_WEB_KEY` | 空 | 该页面的访问 key；也可以直接写在 `GATEWAY_WEB_URL` 的 `?k=` 里 |
 | `GATEWAY_WEB_TIMEOUT_MS` | `5000` | 上游网关 web 请求超时 |
 | `REVEAL_IDENTITIES` | 空（**任何环境都默认关闭**） | 设为 `1` 时把真实账号身份发给浏览器，仅用于本机对账 |
+| `IFRAME_REDIRECT_URL` | 空 | 非 iframe 直接访问时 302 跳转的绝对 http(s) 地址；留空不跳转；dev 不生效 |
+| `IFRAME_ALLOWED_ORIGIN` | 空 | 唯一允许用 iframe 嵌入本页面的父域（如 `https://newapi.example.com`）；留空不限制；dev 不生效 |
 
 临时图床的 `S3_*` / `TEMP_IMAGE_*` 变量见上面的「临时图床」一节。
 
