@@ -20,12 +20,13 @@ import {
   type NodeTypes,
 } from '@xyflow/react'
 import { Activity, Waypoints } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, useLayoutEffect, useReducer, type CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect, useReducer, type CSSProperties } from 'react'
 import { Skeleton } from '~/components/ui/skeleton'
 import { expireGhosts, syncGhosts, type GhostTrip, type KnownTrip } from '~/features/routing/ghosts'
 import { emptyStageCopy, SOURCE_NOTICE, durationLabel, bareModel, compactModelLabel, resetLabel, tokensLabel, usedPercentLabel } from '~/features/routing/labels'
 import { advanceDot, dotTrip } from '~/features/routing/motion'
 import { computeWiring, focusTrip, type WireState } from '~/features/routing/wiring'
+import { parseCompactRows, parseRoutingStageBatch, type RoutingStageBatch } from '~/lib/routing/compact'
 import { deriveRoutingView } from '~/lib/routing/derive'
 import { easeInOut, layoutStage, stageMetrics, type Box, type Point } from '~/lib/routing/geometry'
 import { frameForTrip, type TripFrame } from '~/lib/routing/timeline'
@@ -98,12 +99,6 @@ type StageEdge = Edge<WireEdgeData, 'route-wire'>
 
 /** 上游只保留最近一段轨迹；客户端也按这个上限丢最旧的，避免无限增长。 */
 const MAX_ROUTES = 60
-/** 一轮轮询结束到下一轮开始之间的间隔：上游本机毫秒级响应，1.1 秒足够跟手。 */
-const POLL_MS = 1_200
-/** 连续失败后的退避上限，网络恢复时下一轮就能接上。 */
-const MAX_BACKOFF_MS = 6_000
-/** 没配置或 key 被拒时不必每秒重试：这不是网络抖动，隔一会儿再看就行。 */
-const IDLE_BACKOFF_MS = 30_000
 
 /** 还没拿到第一份数据时的占位来源：页面此时只画骨架，不会读它。 */
 const PENDING_SOURCE: RoutingSourceInfo = {
@@ -113,8 +108,6 @@ const PENDING_SOURCE: RoutingSourceInfo = {
   revealed: false,
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-
 function parseTime(iso: string | undefined): number {
   const value = iso ? Date.parse(iso) : Number.NaN
   return Number.isFinite(value) ? value : 0
@@ -123,17 +116,15 @@ function parseTime(iso: string | undefined): number {
 /**
  * 订阅路由轨迹。
  *
- * 首屏那一条由首页 loader 拿好（SSR 也要有内容），这里从它的 `seq` 接着往下要
- * 增量，按 `id` 合并进同一个 Map——上游每次更新（多一次尝试、结束）都会重发整条
- * 路由，所以“新的覆盖旧的”就够了。
- *
- * 浏览器直接请求同源的 `/feed/routing?after=N`（不做成 server function：这条路径
- * 只是转发 JSON，没有任何序列化/校验的价值）。为什么用循环而不是定时器：`after`
- * 必须取上一轮响应的 `seq`，两轮之间不能有并发；而且页面在后台时应当停下来，
- * 回到前台再从当前 `seq` 续上。
+ * 首屏那一条由首页 loader 拿好（SSR 也要有内容），挂载后打开一条 SSE 长连接
+ * `/feed/routing/stream`（不做成 server function：这条路径只是转发攒批帧）。服务端
+ * 每 300ms 读一次上游增量攒一帧推过来，前端按 `id` 合并进同一个 Map——上游每次
+ * 更新（多一次尝试、结束）都会重发整条路由，所以“新的覆盖旧的”就够了。
+ * 页面切到后台时 close() 断开连接省流量，切回前台重新建连，从服务端停住的
+ * `seq` 继续读增量，不漏新请求。
  */
 export function useRoutingStream(seed: RoutingFeed | undefined): {
-  /** 最近一份完整数据；种子缺失时在第一次轮询返回前是 undefined。 */
+  /** 最近一份完整数据；种子缺失时在第一帧 SSE 返回前是 undefined。 */
   feed: RoutingFeed | undefined
   view: RoutingView
   source: RoutingSourceInfo
@@ -165,23 +156,25 @@ export function useRoutingStream(seed: RoutingFeed | undefined): {
   }, [seed])
 
   useEffect(() => {
-    let cancelled = false
-    let backoff = 0
+    let stream: EventSource | null = null
 
     const merge = (incoming: RoutingFeed) => {
       const snapshot = incoming.snapshot
       if (!snapshot) {
-        // 这一轮没读到快照（未配置 / 被拒 / 连不上）：保留上一份内容，只换状态。
+        // 这一帧没读到快照（未配置 / 被拒 / 连不上）：保留上一份内容，只换状态。
         setFeed((previous) => ({
           snapshot: previous?.snapshot ?? null,
           source: incoming.source,
         }))
         return
       }
-      // 上游重启后 seq 会回落：清空本地合并表，从 0 重新要一次整段轨迹。
+      // 上游重启后 seq 会回落：清空本地合并表。服务端那边 afterSeq 也只进不退，
+      // 所以 seq 回落的这一帧先丢掉——下一拍服务端见 seq < afterSeq 会从 0 重读整段，
+      // 那时前端 seqRef 已经归零，能接住整段（见 api/routing.ts 的 tick）。
       if (snapshot.seq < seqRef.current) {
         mapRef.current.clear()
         seqRef.current = 0
+        return
       }
       const map = mapRef.current
       for (const route of snapshot.routes) map.set(route.id, route)
@@ -192,43 +185,47 @@ export function useRoutingStream(seed: RoutingFeed | undefined): {
       setRevision((value) => value + 1)
     }
 
-    const pump = async () => {
-      while (!cancelled) {
-        if (typeof document !== 'undefined' && document.hidden) {
-          await sleep(POLL_MS)
-          continue
-        }
-        try {
-          const response = await fetch(
-            `/feed/routing?after=${seqRef.current}`,
-            {
-              cache: 'no-store',
-              headers: { accept: 'application/json' },
-            },
-          )
-          if (!response.ok) throw new Error(`routing feed ${response.status}`)
-          const incoming = (await response.json()) as RoutingFeed
-          if (cancelled) return
-          merge(incoming)
-          if (incoming.source.state === 'connected') {
-            backoff = 0
-            setLive(true)
-          } else {
-            setLive(false)
-            if (incoming.source.state !== 'unreachable') backoff = IDLE_BACKOFF_MS
-          }
-        } catch {
-          if (cancelled) return
-          setLive(false)
-          backoff = Math.min(MAX_BACKOFF_MS, backoff ? backoff * 2 : POLL_MS * 2)
-        }
-        await sleep(Math.max(POLL_MS, backoff))
-      }
+    const applyBatch = (batch: RoutingStageBatch) => {
+      // rows 是紧凑行线格式：只做 200 条截断后丢弃，不渲染列表（舞台只看 feed）。
+      parseCompactRows(batch.rows)
+      merge(batch.feed)
+      setLive(batch.source.state === 'connected')
     }
 
-    void pump()
+    const connect = () => {
+      if (stream || document.hidden) return
+      stream = new EventSource('/feed/routing/stream')
+      stream.onmessage = (event) => {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(event.data) as unknown
+        } catch {
+          // 一帧坏数据不拖垮连接：丢这一帧，下一帧接着来。
+          return
+        }
+        const batch = parseRoutingStageBatch(parsed)
+        if (batch) applyBatch(batch)
+      }
+      stream.onerror = () => setLive(false)
+    }
+
+    const disconnect = () => {
+      stream?.close()
+      stream = null
+    }
+
+    // 切后台断开、切回前台重连：后台攒下来的增量不补推，服务端 afterSeq 停在断开那拍，
+    // 重连后从当前 seq 继续读（服务端每拍都读上游增量，不会漏新请求）。
+    const onVisibilityChange = () => {
+      if (document.hidden) disconnect()
+      else connect()
+    }
+
+    connect()
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
-      cancelled = true
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      disconnect()
     }
   }, [])
 
@@ -267,14 +264,15 @@ function trim(map: Map<number, RoutingRoute>): void {
   for (const route of oldest) map.delete(route.id)
 }
 
+
 // === Route ===
 
 /**
  * 首页里的一块“请求路径”图：只看图，不列请求。
  *
  * 数据通路：loader 的种子负责首屏（SSR 输出因此总是确定的形状，没有瀑布），
- * 挂载后由 useRoutingStream 接着按 `after=seq` 拉增量。种子缺失时先画骨架，
- * 第一次轮询回来就换成真的舞台。
+ * 挂载后由 useRoutingStream 打开一条 `/feed/routing/stream` SSE 长连接，服务端
+ * 每 300ms 攒一批舞台增量推过来合并。种子缺失时先画骨架，第一帧回来就换成真的舞台。
  *
  * 身份默认在服务端就被抹成 ***，这里只把它画成高斯模糊的样子；本机调试
  * （revealed: true）时数据源会带真实账号与 provider，卡片直接显示原文，
@@ -316,6 +314,7 @@ export function RoutingSection(props: RoutingSectionProps) {
           </div>
         )}
       </div>
+
     </section>
   )
 }

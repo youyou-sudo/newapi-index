@@ -22,7 +22,7 @@
 - **区块顺序固定**（路由/大文件内）：`// === Types ===` → `// === Mutations ===` → `// === Route ===` →
   `// === Subcomponents ===`。改代码时先按锚点定位，不要靠行号。
 - **验证只跑 `bunx tsc --noEmit`**。除非用户明确要求，不要跑 `furin build`、`bun run verify`（两者都要构建产物）。
-- **数据只有一条通路**：路由 loader。客户端只允许两条网络请求 —— `GET /feed/routing?after=`（取数）
+- **数据只有一条通路**：路由 loader。客户端只允许两条网络请求 —— `GET /feed/routing/stream` SSE（取数）
   与 `POST /feed/refresh`（只失效服务端缓存）。新增 `fetch` 一律视为设计错误。
 - **改了标签/格式化/派生逻辑**，对应纯函数模块的测试就是验收口径：`bun run test`（vitest）。
 
@@ -31,7 +31,7 @@
 ```text
 src/server.ts                      Elysia 入口：CORS/预检、SPA 数据 no-store、挂 /feed/* 与 furin、--healthcheck
 src/api/dashboard.ts               POST /feed/refresh：revalidatePath + 按需强制重读上游（no-store）
-src/api/routing.ts                 GET /feed/routing?after=N：增量轨迹（no-store）
+src/api/routing.ts                 GET /feed/routing/stream：SSE 舞台增量（300ms 攒批）
 src/pages/page.tsx                 '/' 路由：defineRoute 链 + loader + 页面全部局部 UI（Types/Mutations/Route/Subcomponents）
 src/pages/layout.tsx               根布局（ssg）：<html>/head/主题桥接脚本/<Scripts>
 src/pages/error.tsx                错误边界（展示层已内联）
@@ -113,7 +113,7 @@ import { Link } from '@teyik0/furin/link'
 ### 4. 客户端取数的唯一样子（`src/features/routing/routing.tsx` 的 `useRoutingStream`）
 
 ```ts
-const response = await fetch(`/feed/routing?after=${seq}`, { cache: 'no-store' })
+const source = new EventSource('/feed/routing/stream') // 服务端每 300ms 攒批推一帧
 ```
 
 ### 5. server-only 边界

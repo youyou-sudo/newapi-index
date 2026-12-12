@@ -1286,7 +1286,7 @@ async function runChecks() {
     return 'form action="/" method="get" data-server-search + hidden status/sort/view only + submit; GET ?q=open and ?status=error render the narrowed list server-side through the same local filter; ?q=open&sort=usage&view=list preserves sort/view; no 统计区间/累计用量/天用量 and no daily-bars component' + canonical
   })
 
-  await check('C26', 'search and filters are local state (no navigation); page data refreshes via router.refresh(); client may only call /feed/routing (data) and /feed/refresh (cache invalidation)', async () => {
+  await check('C26', 'search and filters are local state (no navigation); page data refreshes via router.refresh(); client may only call /feed/routing/stream SSE (data) and /feed/refresh (cache invalidation)', async () => {
     const toolbar = sectionOf(routePageSource(), 'export function DashboardToolbar', 'export function SummaryStats')
     const page = sectionOf(routePageSource(), 'export function DashboardPage', 'const RISE_START_MS')
     const toolbarReset = (toolbar.match(/resetScroll:\s*false/g) || []).length
@@ -1365,8 +1365,10 @@ async function runChecks() {
     }
     assert(fetchHits.length === 0, 'client data fetching remains outside the routing stream and the refresh endpoint: ' + fetchHits.join(', '))
     const stream = fileText(streamFile)
-    assert(stream.indexOf('fetch(') !== -1, 'routing stream no longer polls the feed')
-    assert(stream.indexOf('/feed/routing?after=') !== -1, 'routing stream does not poll /feed/routing?after=')
+    assert(stream.indexOf('new EventSource(') !== -1, 'routing stream does not open an EventSource')
+    assert(stream.indexOf('/feed/routing/stream') !== -1, 'routing stream does not subscribe to /feed/routing/stream')
+    assert(stream.indexOf('visibilitychange') !== -1, 'routing stream does not pause on visibilitychange')
+    assert(stream.indexOf('fetch(') === -1 && stream.indexOf('/feed/routing?after=') === -1, 'routing stream still polls /feed/routing?after= instead of SSE')
     const refreshRequest = fileText(refreshRequestFile)
     assert(refreshRequest.indexOf("'/feed/refresh'") !== -1, 'refresh request helper does not POST /feed/refresh')
     // 同一个接口的两个模式：自动刷新带 reload=0（只失效 ISR），手动刷新强制重读上游。
@@ -1388,7 +1390,7 @@ async function runChecks() {
       refreshUsesRouter: true,
       refreshDirectFetch: false,
     }
-    return 'no navigate/resetScroll: search text and filters are local state over the loaded payload; ' + navigateCalls + ' toolbar navigate() call; periodic + manual page refresh use router.refresh(); client network is only /feed/routing?after= (data) and POST /feed/refresh (cache invalidation, no data)'
+    return 'no navigate/resetScroll: search text and filters are local state over the loaded payload; ' + navigateCalls + ' toolbar navigate() call; periodic + manual page refresh use router.refresh(); client network is only the SSE stream /feed/routing/stream (data) and POST /feed/refresh (cache invalidation, no data)'
   })
 
   // --- task-8 relay Bearer auth checks ------------------------------------
@@ -1921,7 +1923,8 @@ async function runChecks() {
     assert(layoutFile.indexOf('<HeadContent') !== -1, 'root shell does not render <HeadContent />')
     assert(layoutFile.indexOf('<Scripts') !== -1, 'root shell does not render <Scripts />')
     const routingApi = fileText(path.join(ROOT, 'src', 'api', 'routing.ts'))
-    assert(routingApi.indexOf("'/feed/routing'") !== -1, 'src/api/routing.ts does not register /feed/routing')
+    assert(routingApi.indexOf("'/feed/routing/stream'") !== -1, 'src/api/routing.ts does not register /feed/routing/stream')
+    assert(routingApi.indexOf('text/event-stream') !== -1, 'src/api/routing.ts does not serve an SSE feed')
     evidence.frameworkContract = {
       versions: { furin: pkg.dependencies['@teyik0/furin'], elysia: pkg.dependencies.elysia },
       pagesDir: './src/pages',
@@ -1932,9 +1935,9 @@ async function runChecks() {
       pageMode: 'isr',
       revalidate: 60,
       pageData: '__FURIN_DATA__',
-      api: 'GET /feed/routing',
+      api: 'GET /feed/routing/stream (SSE)',
     }
-    return '@teyik0/furin ' + pkg.dependencies['@teyik0/furin'] + ' + elysia ' + pkg.dependencies.elysia + '; no TanStack Query/Router/Start/Redact; furin({ pagesDir: "./src/pages", style: "nextjs" }) + default app; layout.tsx/page.tsx ISR 60 page with loader/head; root shell HeadContent+Scripts; GET /feed/routing'
+    return '@teyik0/furin ' + pkg.dependencies['@teyik0/furin'] + ' + elysia ' + pkg.dependencies.elysia + '; no TanStack Query/Router/Start/Redact; furin({ pagesDir: "./src/pages", style: "nextjs" }) + default app; layout.tsx/page.tsx ISR 60 page with loader/head; root shell HeadContent+Scripts; GET /feed/routing/stream (SSE)'
   })
 
   await check('C35', 'ISR page payload carries the validated search and keeps its SSR marker', async () => {
@@ -2006,7 +2009,7 @@ async function runChecks() {
     return 'typing filters the loaded list locally (no navigate/timer/debounce/request); /?q=WorkBuddy still renders the initial narrowed list from the URL (3 / 4) with q=WorkBuddy in __FURIN_DATA__; default search empty'
   })
 
-  await check('C38', 'sandboxed-iframe CORS: preflight, document, /_client assets and /feed/routing', async () => {
+  await check('C38', 'sandboxed-iframe CORS: preflight, document, /_client assets and /feed/routing/stream', async () => {
     const preflight = await fetch(BASE + '/', {
       method: 'OPTIONS',
       headers: {
@@ -2052,25 +2055,44 @@ async function runChecks() {
     assert(webFonts.length === 0, 'bundled web font assets should be gone: ' + webFonts.join(', '))
 
     // 旧的 /_serverFn + x-tsr-serverfn/CSRF 协议随 TanStack 一起删掉了。iframe 里唯一
-    // 还会主动发的请求是轨迹增量接口，它必须同样对 opaque origin 可用且不可缓存。
-    const feed = await fetch(BASE + '/feed/routing?after=0', {
-      headers: { origin: 'null', accept: 'application/json' },
-      signal: AbortSignal.timeout(10000),
-    })
-    const feedHeaders = headersToObject(feed.headers)
-    const feedText = await feed.text()
-    assert(feed.status === 200, 'opaque-origin /feed/routing failed: ' + feed.status)
-    assert(feedHeaders['access-control-allow-origin'] === '*', '/feed/routing lacks Access-Control-Allow-Origin')
-    assert(/no-store/.test(feedHeaders['cache-control'] || ''), '/feed/routing is cacheable: ' + feedHeaders['cache-control'])
-    let feedJson = null
+    // 还会主动发的请求是轨迹 SSE 流，它必须同样对 opaque origin 可用且不可缓存。
+    // SSE 是长连接：读 1.5 秒后 abort，只验响应头与首帧形状，不等它自然结束。
+    const sseController = new AbortController()
+    const sseAbort = setTimeout(() => sseController.abort(), 1500)
+    let feed = null
+    let feedText = ''
     try {
-      feedJson = JSON.parse(feedText)
+      feed = await fetch(BASE + '/feed/routing/stream', {
+        headers: { origin: 'null', accept: 'text/event-stream' },
+        signal: sseController.signal,
+      })
+      const reader = feed.body?.getReader()
+      if (reader) {
+        const { value } = await reader.read()
+        feedText = value ? new TextDecoder().decode(value) : ''
+        await reader.cancel().catch(() => {})
+      }
+    } catch {
+      // abort 触发的读取消属预期：下面的头断言照常进行。
+    } finally {
+      clearTimeout(sseAbort)
+    }
+    assert(feed && feed.status === 200, 'opaque-origin /feed/routing/stream failed: ' + (feed ? feed.status : 'no response'))
+    const feedHeaders = headersToObject(feed.headers)
+    assert(feedHeaders['access-control-allow-origin'] === '*', '/feed/routing/stream lacks Access-Control-Allow-Origin')
+    assert(/no-cache/.test(feedHeaders['cache-control'] || ''), '/feed/routing/stream is cacheable: ' + feedHeaders['cache-control'])
+    assert(/text\/event-stream/.test(feedHeaders['content-type'] || ''), '/feed/routing/stream is not text/event-stream: ' + feedHeaders['content-type'])
+    assert((feedHeaders['x-accel-buffering'] || '').toLowerCase() === 'no', '/feed/routing/stream lacks X-Accel-Buffering: no')
+    let feedJson = null
+    const dataLine = feedText.split('\n').find((line) => line.startsWith('data:'))
+    try {
+      feedJson = dataLine ? JSON.parse(dataLine.slice(5).trim()) : null
     } catch {
       feedJson = null
     }
     assert(
       feedJson && feedJson.source && typeof feedJson.source.state === 'string',
-      '/feed/routing did not return the routing feed JSON: ' + feedText.slice(0, 120),
+      '/feed/routing/stream did not send a routing batch frame: ' + feedText.slice(0, 120),
     )
 
     evidence.hostCors = {
@@ -2094,11 +2116,13 @@ async function runChecks() {
         status: feed.status,
         allowOrigin: feedHeaders['access-control-allow-origin'],
         cacheControl: feedHeaders['cache-control'],
+        contentType: feedHeaders['content-type'],
+        accelBuffering: feedHeaders['x-accel-buffering'],
         sourceState: feedJson ? feedJson.source.state : null,
       },
       webFontAssets: webFonts.length,
     }
-    return 'OPTIONS 204 + ACAO/allow-headers/methods; document ACAO:* exposing x-furin-build-id; /_client/' + assetName + ' 200 with ACAO; /feed/routing?after=0 200 + ACAO + no-store JSON; no web font assets'
+    return 'OPTIONS 204 + ACAO/allow-headers/methods; document ACAO:* exposing x-furin-build-id; /_client/' + assetName + ' 200 with ACAO; /feed/routing/stream 200 + ACAO + no-cache text/event-stream (first batch frame read, then aborted); no web font assets'
   })
 
   await check('C39', 'each account shows its readAt as the data update time', async () => {

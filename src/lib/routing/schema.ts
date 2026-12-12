@@ -54,6 +54,9 @@ const routeSchema = z.catchall(
     seq: z._default(z.number(), 0),
     id: z.number(),
     time: z._default(z.string(), ''),
+    // method/path 不在现行 trace 契约里：上游哪天给了就透传，没给就保持缺省。
+    method: z.optional(z.string()),
+    path: z.optional(z.string()),
     agent: z._default(z.string(), ''),
     model: z._default(z.string(), ''),
     provider: z.optional(z.string()),

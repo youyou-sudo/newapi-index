@@ -15,3 +15,4 @@ dist
 data
 .assets.generated.ts
 .codegraph
+.alma-snapshots

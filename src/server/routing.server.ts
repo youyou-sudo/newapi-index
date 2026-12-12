@@ -205,6 +205,9 @@ function toSnapshot(payload: unknown): RoutingSnapshot | null {
     seq: route.seq,
     id: route.id,
     time: route.time,
+    // 只透传：上游契约里没有 method/path，给了才带走，不编造。
+    method: route.method,
+    path: route.path,
     // agent 是稳定键（哈希乱码，用来配色/分组），agentLabel 才是显示名。
     agent: agentToken(route.agent),
     agentLabel: label(route.agent) ?? undefined,

@@ -63,7 +63,7 @@ VERIFY_PORT=3401 VERIFY_ENV_PORT=3402 VERIFY_LIVE_PORT=3403 VERIFY_NO_KEY_PORT=3
 | furin 契约 | C34 | `package.json` 有 `@teyik0/furin` + `elysia` 且无旧框架；`src/server.ts` 有 `furin({ pagesDir: './src/pages', style: 'nextjs' })` 与 `export default app`；`src/pages/page.tsx` 有 `defineRoute('/')` / `mode: 'isr'` / `revalidate: 60` / `.loader(` / `.head(`；`src/pages/layout.tsx` 有 `defineRootRoute()` / `<HeadContent` / `<Scripts`；`src/api/routing.ts` 提供 `/feed/routing` |
 | 路由数据 | C35 | 首页 `<script id="__FURIN_DATA__">` 的 JSON 可解析、`query` 里 `q` 为空（或缺省）、路径为 `/`；`/?q=open` 的 `q` 为 `open` 且计数为 1/4；两种页面都有 `data-ssr-dashboard` |
 | 本地搜索（静态） | C36 | 见上「本地搜索」；另断言工具栏源码里没有 `setTimeout` / `debounce`、`onChange` 直接写本地搜索词、页面用 `useState(search.q)` 持有搜索词并调用 `applyDashboardFilters(dashboard.accounts, filters)` |
-| CORS / sandbox iframe | C38 | `OPTIONS` → 204 + `ACAO: *` + 允许 GET（回显 `access-control-request-headers`）；带 `Origin` 的文档、`/_client/*.js` 静态资源、`/feed/routing?after=0` 都带 ACAO，并暴露 `x-furin-build-id`；轨迹接口 `cache-control` 含 `no-store` |
+| CORS / sandbox iframe | C38 | `OPTIONS` → 204 + `ACAO: *` + 允许 GET（回显 `access-control-request-headers`）；带 `Origin` 的文档、`/_client/*.js` 静态资源、`/feed/routing/stream`（SSE）都带 ACAO，并暴露 `x-furin-build-id`；轨迹流 `cache-control` 为 `no-cache` |
 | 更新时间 | C39 | 每个 `readAt` 恰好渲染一个 `<time dateTime>`，值与 payload 一致，标签等于 `Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Shanghai' })` |
 | 过期缓存刷新 | C40 | 独立 mock 上游 + TTL=1s + 两个不同 ISR URL（`/`、`/?q=open`）：首个 live 页面 `source.cache === 'miss'` 且恰好 1 次上游；等过期后第二次 loader 必须 awaited 刷新——上游请求 ≥ 2、新页面仍为 `miss`（从 `__FURIN_DATA__.dashboard.source.cache` 读，不能是 `stale`）、`source.fetchedAt` 前进、HTML 渲染新的 `data[3].balance` marker 且不再出现旧 marker、健康路径没有 stale / 上游失败 badge；探针端口与子进程在 `finally` 清理并断言释放 |
 | 手动刷新 | C41 | 静态断言 `src/api/dashboard.ts` 注册 `/feed/refresh`、调用 `reloadBalanceSnapshot()` 与 `revalidatePath()`，客户端 `refresh-request.ts` 指向该接口、工具栏有 `onRefresh`；运行时 `POST /feed/refresh` → 200 `{ok:true, mode, cache}` + `cache-control: no-store`；随后 `GET /` 仍 200 且重新渲染 `4 / 4`（ISR 条目被清掉后能再生成） |
@@ -99,7 +99,7 @@ VERIFY_PORT=3401 VERIFY_ENV_PORT=3402 VERIFY_LIVE_PORT=3403 VERIFY_NO_KEY_PORT=3
 | `OPTIONS /` + 预检头 | 204 + `ACAO: *` + `Access-Control-Allow-Methods: GET,HEAD,POST,OPTIONS` + 回显 `access-control-request-headers` + `Max-Age: 600` |
 | `GET /_client/*.css` / `*.js` | 200 `text/css` / `text/javascript`；`Cache-Control: public, max-age=31536000, immutable, public, max-age=86400`；带 Origin 时有 ACAO |
 | `GET /public/<静态文件>` | 200，`Cache-Control: public, max-age=86400`（public 资源的前缀是 `/public/`，不是根路径） |
-| `GET /feed/routing?after=0` | 200 `application/json` + `Cache-Control: no-store`；带 Origin 时带 ACAO |
+| `GET /feed/routing/stream`（SSE） | 200 `application/json` + `Cache-Control: no-store`；带 Origin 时带 ACAO |
 | `GET /api/foo`、`/providers/x`、`/settings`、`/nope` | 全部 404；404 页面不带 `Cache-Control` |
 | `GET /_furin/health/live`、`/_furin/health/ready` | 均 200 |
 | 压缩 | `GET /` 带 `Accept-Encoding: gzip, br` 时**没有** `Content-Encoding` / `Vary`——源站不压缩，交反向代理 |

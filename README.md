@@ -7,7 +7,7 @@
 - **文件式路由（`src/pages`，`style: "nextjs"`）**：`layout.tsx` 是文档外壳（`defineRootRoute()` + `mode: "ssg"`），`page.tsx` 是唯一业务路由（`defineRoute("/")` + `mode: "isr", revalidate: 60`），未匹配 URL 与异常分别落到 `not-found.tsx` / `error.tsx`——这两个是 nextjs 风格的目录级边界文件，默认导出组件而不是 `defineRoute()` 路由。
 - **URL 搜索参数归一化**：零依赖手写解析器 `src/lib/balance/search.ts` 决定 `q/status/sort/view` 的默认值与非法值回落；路由层的 Elysia schema 只做“这是不是字符串”的把关，长度、枚举与回落规则只有这一套，服务端、浏览器与测试共用。
 - **路由 loader 取数**：`src/pages/page.tsx` 的 `.loader()` 直接调用 server-only 数据层（`src/server/balance.server.ts`：TTL 缓存 + single-flight + fixture 降级；缓存过期时在 loader 里 **await** 一次上游刷新），**没有 server function、没有 `/api`**。
-- **路由轨迹增量**：loader 只等 800 ms 的路由种子（超时先渲染骨架），浏览器挂载后轮询同源 `GET /feed/routing?after=<seq>`；上游登录 cookie 与打码都留在服务端。
+- **路由轨迹增量**：loader 只等 800 ms 的路由种子（超时先渲染骨架），浏览器挂载后轮询同源 `GET /feed/routing/stream`（SSE 长连接）；上游登录 cookie 与打码都留在服务端。
 - **长开页面原地刷新（60 秒一次）**：`src/pages/page.tsx` 的 `useDashboardRefresh` 每 60 秒刷新一轮（页面隐藏时暂停、失败指数退避、上限 120 秒），一轮 = 先 `POST /feed/refresh?reload=0` 让服务端 ISR 条目失效（**不**强制重读上游，余额仍受 30 秒 TTL 保护）+ 再 `router.refresh()` 重跑当前路由 loader 并原地更新组件树（不新增历史、不重置滚动、不丢搜索框输入）。**只调 `router.refresh()` 是不够的**：ISR 条目在 60 秒内是共享缓存，刷出来的还是页面加载时那份快照，浏览器还会按 `stale-while-revalidate` 直接复用上一轮 body——两者叠起来就是“页面每分钟都发请求、显示的数据却一直是一两分钟前”的那个 bug。现在 SPA 数据响应在 `src/server.ts` 里被 `app.wrap()` 改成 `no-store`（文档的 ISR 缓存头不受影响），每一轮拿到的都是这一次渲染的结果。
 - **手动刷新按钮（也算一次更新）**：工具栏右侧的「刷新」按钮先 `POST /feed/refresh`——服务端强制重读一次上游余额（跳过 TTL）并 `revalidatePath('/', 'page')` 清掉首页 ISR 条目——再 `router.refresh()` 原地重跑 loader；完成时把自动更新的 60 秒节奏从头算起，所以不会出现“刚点完几秒又自动刷一次”。`/feed/refresh` 是除 `/feed/routing` 外唯一允许的客户端请求，且它不返回账户数据。
 - **完整文档渲染**：`layout.tsx` 的 `.layout()` 输出完整 `<html>`（head 元信息、宿主主题桥接脚本、body、`<Scripts />`）；页面 `.head()` 只改 `<head>`，不再自己写文档骨架。
@@ -33,7 +33,7 @@
 | 框架 | **@teyik0/furin 0.9.0-alpha.2**：`src/pages` + `nextjs` 风格的 `layout.tsx` / `page.tsx` 文件路由、SSG/ISR/SSR 渲染模式、Bun 构建与单文件编译 |
 | HTTP 服务 | **Elysia 2.0.0-beta.32**：`src/server.ts` 挂 CORS、`/feed/routing` + `/feed/refresh` API、furin 页面与 `--healthcheck` |
 | UI | **React 19.3.1**（真实运行时，无替换）+ Tailwind CSS v4 + Lucide icons |
-| 数据 | 路由 loader + server-only 模块（TTL / single-flight / fixture，过期时等待上游刷新）；浏览器轮询 `/feed/routing`，每 60 秒 `POST /feed/refresh?reload=0` + `router.refresh()`，点「刷新」时 `POST /feed/refresh` + `router.refresh()`（并重置 60 秒节奏） |
+| 数据 | 路由 loader + server-only 模块（TTL / single-flight / fixture，过期时等待上游刷新）；浏览器以 SSE 订阅 `/feed/routing/stream`，每 60 秒 `POST /feed/refresh?reload=0` + `router.refresh()`，点「刷新」时 `POST /feed/refresh` + `router.refresh()`（并重置 60 秒节奏） |
 | 校验 | Elysia `t`（路由 query）+ Zod 4（上游响应，仅服务端）；URL 归一化零依赖 |
 | 构建 | `furin build --target bun` + `tsc --noEmit` |
 | 测试 | Vitest 5（当前 14 个文件 / 162 个用例） |
@@ -115,7 +115,7 @@ Bun 启动时会自动读取仓库根目录的 `.env`；平台注入的环境变
 ```text
 src/pages/          文件式路由（nextjs 风格）：layout.tsx（文档外壳）、page.tsx（首页 ISR）、error.tsx / not-found.tsx（目录边界）
 src/server.ts       Elysia 入口：onRequest CORS + 预检、app.wrap() 把 SPA 数据响应改成 no-store、挂 /feed/routing 与 /feed/refresh 与 /feed/upload、启动临时图床清理、挂 furin、--healthcheck
-src/api/routing.ts  GET /feed/routing?after=N（增量轨迹，no-store）
+src/api/routing.ts  GET /feed/routing/stream（SSE 舞台增量，300ms 攒批）
 src/api/dashboard.ts POST /feed/refresh[?reload=0]（revalidatePath + 按需强制重读上游，no-store）
 src/api/temp-image.ts POST /feed/upload（multipart：file + ttl，验图 → 写 S3 → 落 SQLite，no-store）
 src/server/         server-only 数据层：balance.server.ts、routing.server.ts、reveal.server.ts、temp-image.server.ts（Bun.Image/Bun.hash/Bun.s3 + bun:sqlite + 3 小时清理）
@@ -208,7 +208,7 @@ hero 文案后的「唔……就决定是你啦！」按钮会整页跳出 sandb
 | 路径 | `Cache-Control` | 其他 |
 | --- | --- | --- |
 | `/`、`/?q=…`（ISR） | `public, max-age=0, s-maxage=60, stale-while-revalidate=60` | `ETag`、`Content-Length`、`cache-tag: /`、`x-furin-build-id` |
-| `/feed/routing?after=N` | `no-store` | `application/json`，带 Origin 时有 `ACAO: *` |
+| `/feed/routing/stream`（SSE） | `no-cache` | `text/event-stream`，带 Origin 时有 `ACAO: *` |
 | `/feed/refresh`（POST） | `no-store` | `application/json`（`ok/reload/fetchedAt/cache/mode`），带 Origin 时有 `ACAO: *`；`?reload=0` 只失效不重读上游 |
 | `/?_furin=data`（SPA 数据，自动刷新打的就是它） | `private, no-store` | `application/x-ndjson`；由 `src/server.ts` 的 `app.wrap()` 改写（框架默认是 `s-maxage=60, stale-while-revalidate=60`，会让浏览器复用上一轮 body） |
 | `/_client/*.js`、`/_client/*.css` | `public, max-age=31536000, immutable`（响应里还拼了一段 `public, max-age=86400`） | `ETag`、`Content-Range`、`x-furin-build-id` |
@@ -231,7 +231,7 @@ hero 文案后的「唔……就决定是你啦！」按钮会整页跳出 sandb
 
 ```bash
 curl -sSI https://<面板域名>/                      | grep -i 'cache-control\|etag'
-curl -sSI 'https://<面板域名>/feed/routing?after=0' | grep -i 'cache-control'
+curl -sSI 'https://<面板域名>/feed/routing/stream' | grep -i 'cache-control'
 curl -sSI https://<面板域名>/_client/<入口>.js      | grep -i 'cache-control'
 ```
 
@@ -272,7 +272,7 @@ src/pages/page.tsx  .loader()             （服务端执行；客户端导航�
   -> parseDashboardSearch(search)          （归一化，无运行时依赖）
   -> applyDashboardFilters(payload, filters)（q/status/sort/view 都是本地 state，本地过滤，不发请求）
 浏览器
-  -> GET /feed/routing?after=<seq>          （增量轮询；no-store；失败退避）
+  -> GET /feed/routing/stream           （SSE 长连接；300ms 攒批；no-cache）
   -> POST /feed/refresh?reload=0 每 60s     （只清 ISR 条目，不强制重读上游）
   -> router.refresh()                      （重跑当前路由 loader 原地更新；无历史记录）
   -> POST /feed/refresh                    （点「刷新」时：跳过 TTL 强制重读上游 + revalidatePath 清 ISR）

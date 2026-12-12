@@ -64,7 +64,7 @@ node -e "const fs=require('fs'),z=require('zlib');for(const f of process.argv.sl
 2. `<link rel="stylesheet" href="/_client/_hydrate-*.css">`：阻塞渲染，br 后约 7 KB；
 3. 6 条 `<link rel="modulepreload">`（路由 chunk、3 个共享运行时、error、not-found）+ 末尾一条 `<script type="module" src="/_client/_hydrate-*.js">`；
 4. hydration 完成、`window load` 之后：空闲回调（或 pointerenter / focus / touchstart）再取 `sort-select-impl`；
-5. 首屏之后浏览器开始轮询 `GET /feed/routing?after=0`（若 loader 的 800 ms 种子超时，第一次轮询补上轨迹）；长开的 iframe 页面每 60 s 刷新一轮：先 `POST /feed/refresh?reload=0` 只清服务端 ISR 条目（不强制重读上游，余额仍受 30 s TTL 保护），再 `router.refresh()` 由 furin 重跑当前路由 loader 原地更新组件树（不产生额外首屏请求，也不改变 Scroll/历史）。用户点「刷新」时把同一接口换成强制模式（跳过 TTL 重读上游 + 清 ISR），随后同样走 `router.refresh()`，并把 60 s 的节奏从头算起（点一次也算一次更新）。
+5. 首屏之后浏览器开始轮询 `GET /feed/routing/stream`（SSE）（若 loader 的 800 ms 种子超时，第一次轮询补上轨迹）；长开的 iframe 页面每 60 s 刷新一轮：先 `POST /feed/refresh?reload=0` 只清服务端 ISR 条目（不强制重读上游，余额仍受 30 s TTL 保护），再 `router.refresh()` 由 furin 重跑当前路由 loader 原地更新组件树（不产生额外首屏请求，也不改变 Scroll/历史）。用户点「刷新」时把同一接口换成强制模式（跳过 TTL 重读上游 + 清 ISR），随后同样走 `router.refresh()`，并把 60 s 的节奏从头算起（点一次也算一次更新）。
 6. **SPA 数据响应（`?_furin=data`）是 `no-store`**：自动刷新打的正是这个请求，若保留框架默认的 `stale-while-revalidate=60`，浏览器会把上一轮的 body 交给 fetch（网络请求照发、数据不新），60 s 的刷新会退化成 2 分钟才更新一次。头在 `src/server.ts` 的 `app.wrap()` 里改写；文档的 ISR 头不受影响。
 7. 代价（如实记录）：每轮自动刷新会让首页 ISR 条目失效并触发一次真实再生成（命中余额缓存时约几十 ms；TTL 刚好过期、需要等上游时 500–900 ms，实测前端每轮耗时 0.5–0.8 s，页面内容整体替换但滚动与输入不丢）。有客户端在轮询时，ISR 的 HTML 共享缓存基本只对“没有活动页面的首次访问”有效。
 
@@ -93,7 +93,7 @@ node -e "const fs=require('fs'),z=require('zlib');for(const f of process.argv.sl
 | 路径 | `Cache-Control` | 其他头 | 结论 |
 | --- | --- | --- | --- |
 | `/`、`/?q=…` | `public, max-age=0, s-maxage=60, stale-while-revalidate=60` | `ETag`、`Content-Length`、`cache-tag: /`、`x-furin-build-id` | 浏览器每次导航回源校验（命中 ETag 时 304），CDN 边缘 60 s |
-| `/feed/routing?after=N` | `no-store` | `application/json` | 实时数据，任何中间层都不缓存 |
+| `/feed/routing/stream`（SSE） | `no-cache` | `text/event-stream` | 实时数据，任何中间层都不缓存（`X-Accel-Buffering: no`） |
 | `POST /feed/refresh` | `no-store` | `application/json`（`ok/reload/fetchedAt/cache/mode`） | 缓存失效动作，不返回账户数据；`?reload=0` 是自动刷新用的“只失效、不重读上游”模式 |
 | `/?_furin=data`（SPA 数据） | `private, no-store` | `application/x-ndjson` | 自动刷新打的就是它；框架默认头带 `stale-while-revalidate=60`，由 `app.wrap()` 改写，避免浏览器复用上一轮 body |
 | `/_client/*.js`、`/_client/*.css` | `public, max-age=31536000, immutable`（响应里还拼了一段 `public, max-age=86400`） | `ETag`、`Content-Range` | 内容哈希，一年缓存 |
@@ -143,7 +143,7 @@ curl -sSI -H 'Accept-Encoding: gzip, br' https://<面板域名>/ | grep -i 'cont
 ## 8. 服务端数据与 TTFB
 
 - **余额**：进程内 TTL 30 s（`BALANCE_CACHE_TTL_SECONDS`）+ single-flight。TTL 过期或没有缓存时，loader **等这次上游读取完成再返回**；`stale-while-revalidate` 只由 ISR 的 `revalidate: 60` 提供，服务端不再“先返回旧数据、后台刷新”（那会让 ISR 再生成反复写回过期快照）。上游失败永不 reject：先用旧缓存（`cache: 'stale'` + `source.warning`），无缓存再退到内置 fixture。长开页面由浏览器每 60 s 走一轮“`POST /feed/refresh?reload=0`（只清 ISR 条目）+ `router.refresh()`（重跑 loader）”跟上，不新增取数用的客户端 `fetch`；工具栏「刷新」按钮额外 `POST /feed/refresh`（`reloadBalanceSnapshot()` 跳过 TTL 强制重读 + `revalidatePath('/', 'page')`），随后同样由 `router.refresh()` 把新快照取回页面，并把 60 s 节奏重置。
-- **轨迹**：首页 loader 只等 800 ms（`loadRoutingSeed(800)`），超时先渲染骨架，浏览器轮询 `GET /feed/routing?after=N` 补上；同一个 `after` 的并发轮询在服务端 single-flight。
+- **轨迹**：首页 loader 只等 800 ms（`loadRoutingSeed(800)`），超时先渲染骨架，浏览器轮询 `GET /feed/routing/stream`（SSE） 补上；同一个 `after` 的并发轮询在服务端 single-flight。
 - **可观测**：furin 给每个请求打一条 JSON 日志（`method`、`path`、`status`、`durationMs`、`furin.cache` = `hit|miss`、`furin.render` = `isr|not-found`、`buildId` 走响应头）。算 TTFB 与缓存命中率直接读日志，不需要额外埋点。
 
 ## 9. 不做清单（都有明确理由）
@@ -175,7 +175,7 @@ curl -sSI http://127.0.0.1:3399/ | grep -i 'cache-control\|etag\|content-length\
 curl -sSI -H 'Accept-Encoding: gzip, br' http://127.0.0.1:3399/ | grep -i 'content-encoding\|vary' || echo 'no in-process compression'
 
 # 4) 轨迹接口的缓存头
-curl -sSI 'http://127.0.0.1:3399/feed/routing?after=0' | grep -i 'cache-control'
+curl -sSI 'http://127.0.0.1:3399/feed/routing/stream' | grep -i 'cache-control'
 ```
 
 ## 11. 与旧报告的关系

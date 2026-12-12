@@ -85,6 +85,13 @@ export interface RoutingRoute {
   id: number
   /** 请求到达网关的时间（ISO，带时区）。 */
   time: string
+  /**
+   * HTTP 方法（上游有才透传）：现行 trace 契约没有这个字段，缺省即不存在，
+   * 紧凑行里留空串，绝不编造。
+   */
+  method?: string
+  /** 请求路径（同上：只透传上游真的给了的字段）。 */
+  path?: string
   /** 发起请求的智能体标识（稳定键：哈希乱码，用来配色/分组）。 */
   agent: string
   /** 客户端的展示名；打码后是等字数星号，调试模式才是原名。 */
