@@ -508,8 +508,13 @@ const wirePaths = new Map<string, SVGPathElement>()
  */
 const dotRegistry = new Map<number, HTMLElement>()
 
-/** 沿一条已渲染的连线取点：t 是整条线的弧长比例。取不到返回 null。 */
-function pointOnWire(edgeId: string, t: number): Point | null {
+interface WireHit {
+  point: Point
+  length: number
+}
+
+/** 沿一条已渲染的连线取点：t 是整条线的弧长比例，同时带回弧长。取不到返回 null。 */
+function wireHit(edgeId: string, t: number): WireHit | null {
   const path = wirePaths.get(edgeId)
   if (!path) return null
   let length = 0
@@ -524,16 +529,88 @@ function pointOnWire(edgeId: string, t: number): Point | null {
   try {
     const point = path.getPointAtLength(length * clamped)
     return Number.isFinite(point.x) && Number.isFinite(point.y)
-      ? { x: point.x, y: point.y }
+      ? { point: { x: point.x, y: point.y }, length }
       : null
   } catch {
     return null
   }
 }
 
+/** 沿一条已渲染的连线取点：t 是整条线的弧长比例。取不到返回 null。 */
+function pointOnWire(edgeId: string, t: number): Point | null {
+  return wireHit(edgeId, t)?.point ?? null
+}
+
+function lerpPoint(from: Point, to: Point, t: number): Point {
+  return { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t }
+}
+
+function distance(a: Point, b: Point): number {
+  return Math.hypot(b.x - a.x, b.y - a.y)
+}
+
 /** 网关卡片中心：取不到连线时所有阶段都退回这里，绝不产生 NaN。 */
 function hubMiddle(hub: Box): Point {
   return { x: hub.x + hub.width / 2, y: hub.y + hub.height / 2 }
+}
+
+/**
+ * 补上“被网关盖住的半宽”：连线只画到网关边缘就停了（智能体线停在左边缘、
+ * 候选线从右边缘出发），点按线上比例算时，上一段在左边缘收尾、下一段从右边缘
+ * 起步，中间凭空跳一整格网关宽——就是现在看到的跳变。
+ *
+ * 解决：把缺的半段（线尾 -> 网关中心）算进总弧长。进网关的段在中心收尾，
+ * 出网关的段从中心起步，有一段路在卡片下面走（光点层在 RF 节点之下、正被盖住），
+ * 露面时已经在另一条线上了，左右连续、没有跳变。取不到线时退回中心点，同样不跳。
+ */
+interface HubLeg {
+  /** 可见线长 */
+  length: number
+  /** 线在网关那一端的位置（t = hubT 的那个点） */
+  tail: Point
+  /** 线尾到网关中心的直线距离：被盖住那半段的长度 */
+  hidden: number
+}
+
+function hubLeg(edgeKey: string | null, hubT: number, rest: Point): HubLeg | null {
+  if (edgeKey === null) return null
+  const hit = wireHit(edgeKey, hubT)
+  if (hit === null) return null
+  return { length: hit.length, tail: hit.point, hidden: distance(hit.point, rest) }
+}
+
+function clamp01Value(value: number): number {
+  return Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0))
+}
+
+/** 从远端（智能体/卡片）走进网关中心：t=0 在远端，t=1 在中心。hubT 是线在网关端那头的 t（0 或 1）。 */
+function pointEnteringHub(edgeKey: string | null, t: number, hubT: number, rest: Point): Point {
+  const leg = hubLeg(edgeKey, hubT, rest)
+  if (leg === null || edgeKey === null) return rest
+  const farT = 1 - hubT
+  const total = leg.length + leg.hidden
+  const arc = clamp01Value(t) * total
+  if (arc < leg.length) {
+    return pointOnWire(edgeKey, farT + (hubT - farT) * (arc / leg.length)) ?? rest
+  }
+  // 已进网关盖住的半段：沿“线尾 -> 中心”插值，点在卡片下。
+  const k = leg.hidden > 0 ? (arc - leg.length) / leg.hidden : 1
+  return lerpPoint(leg.tail, rest, clamp01Value(k))
+}
+
+/** 从网关中心走出到远端：t=0 在中心，t=1 在远端。hubT 同上。 */
+function pointLeavingHub(edgeKey: string | null, t: number, hubT: number, rest: Point): Point {
+  const leg = hubLeg(edgeKey, hubT, rest)
+  if (leg === null || edgeKey === null) return rest
+  const farT = 1 - hubT
+  const total = leg.length + leg.hidden
+  const arc = clamp01Value(t) * total
+  if (arc < leg.hidden) {
+    const k = leg.hidden > 0 ? arc / leg.hidden : 1
+    return lerpPoint(rest, leg.tail, clamp01Value(k))
+  }
+  const k = leg.length > 0 ? (arc - leg.hidden) / leg.length : 1
+  return pointOnWire(edgeKey, hubT + (farT - hubT) * clamp01Value(k)) ?? rest
 }
 
 /**
@@ -544,6 +621,12 @@ function hubMiddle(hub: Box): Point {
  *
  * 进度按 easeInOut 映射成位置：起步和到站都慢、中段快一点，点才不像被瞬移过去。
  * 时长在 timeline.ts（BOARD_MS / OUT_MS / BACK_MS / HOME_MS），想整体快慢改那里。
+ *
+ * 过网关的几段（登机 / 出程 / 退回 / 回家）都走 pointEnteringHub / pointLeavingHub：
+ * 连线在边缘截断、点却要穿过网关，在边缘处会直接跳到另一边。补上被盖住的半宽后，
+ * 上一段在中心收尾、下一段从中心起步，连续不断。光点层在 RF 节点之下，穿网关时正被盖住。
+ *
+ * 朝向别搞错：智能体线是 agent -> hub，网关端在 t=1；候选线是 hub -> seat，网关端在 t=0。
  */
 function pointForFrame(
   frame: TripFrame,
@@ -553,22 +636,26 @@ function pointForFrame(
 ): Point {
   const rest = hubMiddle(hub)
   const travel = easeInOut(frame.progress)
-  const onAgent = (t: number): Point =>
-    (agentKey === null ? null : pointOnWire(`aw:${agentKey}`, t)) ?? rest
-  const onSeat = (t: number): Point =>
-    (seatKey === null ? null : pointOnWire(`sw:${seatKey}`, t)) ?? rest
+  const agentEdge = agentKey === null ? null : `aw:${agentKey}`
+  const seatEdge = seatKey === null ? null : `sw:${seatKey}`
+  const onSeat = (t: number): Point => pointOnWire(seatEdge ?? '', t) ?? rest
   switch (frame.phase) {
     case 'boarding':
-      return onAgent(travel)
+      // 走进网关中心收尾，而不是停在左边缘等出程从右边缘冒出来。
+      return pointEnteringHub(agentEdge, travel, 1, rest)
     case 'outbound':
-      return onSeat(travel)
+      // 从网关中心起步（前一小段在卡片下），出来时已在候选线上了。
+      return pointLeavingHub(seatEdge, travel, 0, rest)
     case 'held':
       return onSeat(1)
     case 'back':
-      return onSeat(1 - travel)
+      // 退回也走进中心：再出发去下一候选时从中心起步，同样不跳。
+      return pointEnteringHub(seatEdge, travel, 0, rest)
     case 'home':
-      // 先回网关、再回客户端：两段各占一半时间，各自也是 easeInOut。
-      return travel < 0.5 ? onSeat(1 - travel * 2) : onAgent(1 - (travel - 0.5) * 2)
+      // 先回网关中心、再回智能体：两段各占一半时间，各自也是 easeInOut。
+      return travel < 0.5
+        ? pointEnteringHub(seatEdge, travel * 2, 0, rest)
+        : pointLeavingHub(agentEdge, (travel - 0.5) * 2, 1, rest)
     default:
       return rest
   }
