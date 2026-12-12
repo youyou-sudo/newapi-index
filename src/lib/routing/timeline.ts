@@ -25,14 +25,66 @@ export type TripPhase = 'boarding' | 'atHub' | 'outbound' | 'held' | 'back' | 'h
 /**
  * 这一次尝试的飞行时长（毫秒）。
  *
- * 默认用 OUT_MS（慢一点、匀速看得清），但不会长过这次尝试本身：一次 800ms 就答完的
- * 请求，如果点还在路上飞 1.5 秒，画面上就成了“答案先到、点后到”。下限 MIN_FLIGHT_MS
- * 保证再短的尝试也有看得见的移动。
+ * 进行中用 OUT_MS（慢一点、匀速看得清）；结束之后按这次尝试本身的长度收，
+ * 但不短于 MIN_FLIGHT_MS，也不超过 OUT_MS。
+ *
+ * 注意：这个值会随 `attempt.done` 从 OUT_MS 变短，所以调用方必须把起飞时刻
+ * 与这份时长一起钉住（见 `frameForTrip` 的起飞记忆），否则结束那一刻进度
+ * 会凭空跳一截——点表现为“在网关右边跳了一下”。
  */
 function flightMs(attempt: AttemptView): number {
   if (!attempt.done || attempt.endedAt === null) return OUT_MS
   const span = attempt.endedAt - attempt.startedAt
   return Math.min(OUT_MS, Math.max(MIN_FLIGHT_MS, span))
+}
+
+/**
+ * 钉住一次尝试实际用的起飞时刻与飞行时长：飞行时长会随数据结束而变短，
+ * 起飞时刻和时长都必须钉住第一次算出的那一份，否则同一帧的进度会跳。
+ *
+ * 只钉起飞时刻、让时长中途变短也不行：进度 = (now - depart) / flight，
+ * flight 一变短进度立刻往前跳一截（脱离网关右边时就是那一下跳动）。
+ * 短尝试想提前到，就在登记那刻按当时已知的结束时间算时长；已经在飞的
+ * 尝试不追认——它起飞时只知道“还在作答”，就按 OUT_MS 飞完。
+ *
+ * `frameForTrip` 是纯函数、没有地方存状态，所以这份记忆放在模块级，
+ * 以尝试的身份（请求序号 + 尝试序号 + 落点 + 开始时刻）为键。
+ * 尝试从未出现过时返回 null，由调用方按当时算出的起飞登记。
+ */
+interface DepartPin {
+  departAt: number
+  flightMs: number
+  /**
+   * 登记那一刻尝试的结束时刻（还在作答时为 null）。
+   *
+   * 用来识别“同一编号、不同数据”的两份尝试（测试/回放里 routeId 会复用）：
+   * 登记时已经结束的尝试若换了一份结束时间，旧钉住作废；登记时还没结束、
+   * 之后才结束的（真实播放）照常命中。
+   */
+  endedAt: number | null
+}
+
+const departMemo = new Map<string, DepartPin>()
+
+/** 一次尝试的起飞记忆至多留这么多行，防着只增不减。 */
+const DEPART_MEMO_LIMIT = 64
+
+function departKey(trip: TripView, index: number, attempt: AttemptView): string {
+  // 带上尝试开始时刻：同一条请求在测试/回放里换一份数据时不串记忆，
+  // 真实播放里 attempt.startedAt 由 motion 钉在“第一次看到它”的那一帧，不会变。
+  return `${trip.routeId}:${index}:${attempt.seatIndex}:${attempt.startedAt}`
+}
+
+function rememberedDepart(key: string): DepartPin | null {
+  return departMemo.get(key) ?? null
+}
+
+function rememberDepart(key: string, pin: DepartPin): void {
+  if (departMemo.size >= DEPART_MEMO_LIMIT) {
+    const oldest = departMemo.keys().next().value
+    if (oldest !== undefined) departMemo.delete(oldest)
+  }
+  departMemo.set(key, pin)
 }
 
 export interface TripFrame {
@@ -105,13 +157,42 @@ export function frameForTrip(trip: TripView, nowMs: number): TripFrame {
     const flight = flightMs(attempt)
     const desiredArrival = Math.max(previousEnd + flight, attempt.startedAt + ARRIVE_MIN_LAG_MS)
     // 上一段失败时点要先飞回网关，所以起飞只能推迟，不能提前。
-    const departAt = Math.max(desiredArrival - flight, freeAt)
-    const arriveAt = departAt + flight
+    const naturalDepart = Math.max(desiredArrival - flight, freeAt)
+    // 起飞时刻与飞行时长一起钉住：数据结束会让 flight 变短，只钉 departAt
+    // 仍会让进度往前跳一截。登记之后的每一帧都用钉住的那一份窗口算进度，
+    // 窗口外的查询（拿任意时刻倒推整条时间轴）按自然值走，不登记，
+    // 免得假的那一次起飞把真实播放卡住。
+    const key = departKey(trip, index, attempt)
+    let remembered = rememberedDepart(key)
+    // 登记时已经结束、后来却换了一份结束时间：是另一份数据（回放/复用编号），旧钉住作废。
+    if (
+      remembered !== null &&
+      remembered.endedAt !== null &&
+      attempt.endedAt !== null &&
+      remembered.endedAt !== attempt.endedAt
+    ) {
+      departMemo.delete(key)
+      remembered = null
+    }
+    const flyingNow = now >= naturalDepart && now < naturalDepart + flight
+    const pin = remembered
+    const inPinnedWindow =
+      pin !== null && now >= pin.departAt && now < pin.departAt + pin.flightMs
+    const departAt = inPinnedWindow && pin !== null ? pin.departAt : naturalDepart
+    const legFlight = inPinnedWindow && pin !== null ? pin.flightMs : flight
+    if (remembered === null && flyingNow) {
+      rememberDepart(key, {
+        departAt: naturalDepart,
+        flightMs: flight,
+        endedAt: attempt.done ? attempt.endedAt : null,
+      })
+    }
+    const arriveAt = departAt + legFlight
     const last = index === attempts.length - 1
 
     if (now < departAt) return frame('atHub', 0, index, null, true)
     if (now < arriveAt) {
-      return frame('outbound', clampRatio(now, departAt, flight), index, attempt.seatIndex, true)
+      return frame('outbound', clampRatio(now, departAt, legFlight), index, attempt.seatIndex, true)
     }
 
     const settled = attempt.done && attempt.endedAt !== null

@@ -513,26 +513,40 @@ interface WireHit {
   length: number
 }
 
-/** 沿一条已渲染的连线取点：t 是整条线的弧长比例，同时带回弧长。取不到返回 null。 */
+/**
+ * 沿一条已渲染的连线取点：t 是整条线的弧长比例，同时带回弧长。取不到返回 null。
+ *
+ * 取不到时退回该边上一帧的命中：RF 换边时旧 path 会先摘掉、新 path 还没
+ * 挂上，中间那一帧直接退到网关中心，点就会闪回去一下。
+ *
+ * 注意这里只在“取不到”时用上一帧的命中兜底，不能拿上一帧的点跟这一帧
+ * 比较、差太多就返回旧点：同一条线一帧要取两次（先量线尾、再按进度取点），
+ * 第二次必然和第一次差很多，会被误判成“刚换边”而卡一帧，进度就跳一截。
+ */
+const lastWireHit = new Map<string, WireHit>()
+
 function wireHit(edgeId: string, t: number): WireHit | null {
   const path = wirePaths.get(edgeId)
-  if (!path) return null
+  if (!path) return lastWireHit.get(edgeId) ?? null
   let length = 0
   try {
     length = path.getTotalLength()
   } catch {
     // 还没进文档 / 浏览器不支持 SMIL 几何：这一帧就不画点。
-    return null
+    return lastWireHit.get(edgeId) ?? null
   }
-  if (!Number.isFinite(length) || length <= 0) return null
+  if (!Number.isFinite(length) || length <= 0) return lastWireHit.get(edgeId) ?? null
   const clamped = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0))
   try {
     const point = path.getPointAtLength(length * clamped)
-    return Number.isFinite(point.x) && Number.isFinite(point.y)
-      ? { point: { x: point.x, y: point.y }, length }
-      : null
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      return lastWireHit.get(edgeId) ?? null
+    }
+    const hit = { point: { x: point.x, y: point.y }, length }
+    lastWireHit.set(edgeId, hit)
+    return hit
   } catch {
-    return null
+    return lastWireHit.get(edgeId) ?? null
   }
 }
 
@@ -583,25 +597,31 @@ function clamp01Value(value: number): number {
   return Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0))
 }
 
-/** 从远端（智能体/卡片）走进网关中心：t=0 在远端，t=1 在中心。hubT 是线在网关端那头的 t（0 或 1）。 */
-function pointEnteringHub(edgeKey: string | null, t: number, hubT: number, rest: Point): Point {
+/**
+ * 从远端（智能体/卡片）走进网关中心：t=0 在远端，t=1 在中心。hubT 是线在网关端那头的 t（0 或 1）。
+ *
+ * 取不到线返回 null 而不是中心点：连线刚重挂 / 还没进登记表的那一帧，返回中心会让
+ * 球闪回网关中央再弹回线上（右边出程时最显眼的跳动就是这么来的）。调用方拿 null 时
+ * 沿用上一帧的位置，等线挂回来再继续走。
+ */
+function pointEnteringHub(edgeKey: string | null, t: number, hubT: number, rest: Point): Point | null {
   const leg = hubLeg(edgeKey, hubT, rest)
-  if (leg === null || edgeKey === null) return rest
+  if (leg === null || edgeKey === null) return null
   const farT = 1 - hubT
   const total = leg.length + leg.hidden
   const arc = clamp01Value(t) * total
   if (arc < leg.length) {
-    return pointOnWire(edgeKey, farT + (hubT - farT) * (arc / leg.length)) ?? rest
+    return pointOnWire(edgeKey, farT + (hubT - farT) * (arc / leg.length))
   }
   // 已进网关盖住的半段：沿“线尾 -> 中心”插值，点在卡片下。
   const k = leg.hidden > 0 ? (arc - leg.length) / leg.hidden : 1
   return lerpPoint(leg.tail, rest, clamp01Value(k))
 }
 
-/** 从网关中心走出到远端：t=0 在中心，t=1 在远端。hubT 同上。 */
-function pointLeavingHub(edgeKey: string | null, t: number, hubT: number, rest: Point): Point {
+/** 从网关中心走出到远端：t=0 在中心，t=1 在远端。hubT 同上；取不到线返回 null（见 pointEnteringHub）。 */
+function pointLeavingHub(edgeKey: string | null, t: number, hubT: number, rest: Point): Point | null {
   const leg = hubLeg(edgeKey, hubT, rest)
-  if (leg === null || edgeKey === null) return rest
+  if (leg === null || edgeKey === null) return null
   const farT = 1 - hubT
   const total = leg.length + leg.hidden
   const arc = clamp01Value(t) * total
@@ -610,7 +630,7 @@ function pointLeavingHub(edgeKey: string | null, t: number, hubT: number, rest: 
     return lerpPoint(rest, leg.tail, clamp01Value(k))
   }
   const k = leg.length > 0 ? (arc - leg.hidden) / leg.length : 1
-  return pointOnWire(edgeKey, hubT + (farT - hubT) * clamp01Value(k)) ?? rest
+  return pointOnWire(edgeKey, hubT + (farT - hubT) * clamp01Value(k))
 }
 
 /**
@@ -633,7 +653,7 @@ function pointForFrame(
   hub: Box,
   agentKey: string | null,
   seatKey: string | null,
-): Point {
+): Point | null {
   const rest = hubMiddle(hub)
   const travel = easeInOut(frame.progress)
   const agentEdge = agentKey === null ? null : `aw:${agentKey}`
@@ -967,6 +987,8 @@ export function RoutingStage(props: RoutingStageProps) {
       const seatIndex = frame.seatIndex ?? -1
       const seatKey = seatIndex < 0 ? null : (seatsRef.current[seatIndex]?.key ?? null)
       const point = pointForFrame(frame, layoutRef.current.hub, agentKey, seatKey)
+      // 取不到线（刚重挂、还没进登记表）时留在上一帧位置，别闪回网关中心；下一帧线挂回来继续走。
+      if (point === null) return frame
       const returning = frame.phase === 'back' || frame.phase === 'home'
       const failed = returning && trip.attempts[frame.attemptIndex]?.ok === false
       dot.style.transform = `translate(${point.x.toFixed(2)}px,${point.y.toFixed(2)}px)`
