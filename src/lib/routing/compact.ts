@@ -1,7 +1,7 @@
 /**
- * 紧凑请求行：SSE 默认事件的线上格式 `[timestamp, method, path, status]`。
+ * 紧凑请求行：一帧 ws 消息里的线上格式 `[timestamp, method, path, status]`。
  *
- * 数组而不是对象纯粹为了省流量：长驻连接每 300ms 攒一批，字段名重复几百次就是浪费。
+ * 数组而不是对象纯粹为了省流量：长驻连接每 300ms 攒一帧，字段名重复几百次就是浪费。
  * timestamp 是请求到达时刻的 epoch 毫秒；status 还没出来（请求在途）时为 null。
  *
  * method/path 只透传上游真的给了的字段：现行 trace 契约里没有这两个字段，
@@ -28,7 +28,7 @@ export function toCompactRow(route: RoutingRoute): CompactRequestRow {
   ]
 }
 
-/** 解析 SSE 的一帧数据：形状不对就整帧丢弃（返回空数组），不拖垮连接。 */
+/** 解析帧里的紧凑行：形状不对就整行丢弃（返回空数组），不拖垮连接。 */
 export function parseCompactRows(data: unknown): Array<CompactRequestRow> {
   if (!Array.isArray(data)) return []
   const rows: Array<CompactRequestRow> = []
@@ -62,7 +62,7 @@ export function appendCompactRows(
 }
 
 /**
- * 舞台 SSE 帧：服务端每 300ms 攒批推出的一帧。
+ * 舞台帧：服务端每 300ms 攒批、作为一条 ws 消息推出的一帧。
  *
  * 一帧三部分，各管一摊、互不重复：
  * - `rows`：紧凑请求行 `[[timestamp, method, path, status], ...]`，新请求才有；
@@ -91,7 +91,7 @@ export function toStageBatchPayload(
 }
 
 /**
- * 解析一帧舞台 SSE 数据（前端用）：形状不对就整帧丢弃（返回 null），不拖垮连接。
+ * 解析一帧舞台 ws 数据（前端用）：形状不对就整帧丢弃（返回 null），不拖垮连接。
  *
  * 只收 `feed`/`source` 两部分驱动舞台；`rows` 顺带过一遍 `parseCompactRows`
  * 的 200 条截断口径后丢弃（不渲染列表）。`feed` 缺失时退到 doc 里的 source-only 帧。

@@ -78,7 +78,8 @@ jobs:
         run: bun run build
 
       # 验收矩阵：启动 Bun 服务端包（127.0.0.1:3210）跑 41 项 HTTP/SSR/安全断言，
-      # 其中 C04 自己会跑 bun run test 并断言用例数，所以不再单独跑单测。
+      # 其中 C04 自己会跑 bun run test 并断言用例数，所以不再单独跑单测；
+      # C38 还会用 Bun 原生 WebSocket 对 /feed/routing/stream 真握手一次（轨迹是 ws，不是 SSE）。
       # 必须放在 build 之后：需要 .furin/build/bun 里的 server.js / client/；
       # --compile embed 会重建该目录，单文件编译交给下面的镜像构建阶段。
       - name: Acceptance verification

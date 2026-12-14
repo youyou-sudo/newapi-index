@@ -1,13 +1,13 @@
 # 余额面板
 
-一个以 **Furin 0.9**（`nextjs` 风格文件式路由 + 服务端渲染 + ISR）构建、跑在 **Bun 1.4.4 / Elysia 2** 上的内网 AI 订阅余额面板。首页在服务端渲染成完整 HTML，数据读取与打码全部发生在服务器；浏览器只负责交互：轮询轨迹增量、在长开的 iframe 里每 60 秒先 `POST /feed/refresh?reload=0` 让服务端 ISR 条目失效、再用 furin 的 `router.refresh()` 原地重跑 loader，以及在用户点「刷新」时把同一接口换成强制模式（跳过 TTL 重读上游）再原地重跑 loader（点一次也算一次更新，自动更新的 60 秒节奏从头算起）。这些操作都不会直接访问内网余额接口。
+一个以 **Furin 0.9**（`nextjs` 风格文件式路由 + 服务端渲染 + ISR）构建、跑在 **Bun 1.4.4 / Elysia 2** 上的内网 AI 订阅余额面板。首页在服务端渲染成完整 HTML，数据读取与打码全部发生在服务器；浏览器只负责交互：用一条 ws 长连接订阅轨迹增量、在长开的 iframe 里每 60 秒先 `POST /feed/refresh?reload=0` 让服务端 ISR 条目失效、再用 furin 的 `router.refresh()` 原地重跑 loader，以及在用户点「刷新」时把同一接口换成强制模式（跳过 TTL 重读上游）再原地重跑 loader（点一次也算一次更新，自动更新的 60 秒节奏从头算起）。这些操作都不会直接访问内网余额接口。
 
 ## 功能
 
 - **文件式路由（`src/pages`，`style: "nextjs"`）**：`layout.tsx` 是文档外壳（`defineRootRoute()` + `mode: "ssg"`），`page.tsx` 是唯一业务路由（`defineRoute("/")` + `mode: "isr", revalidate: 60`），未匹配 URL 与异常分别落到 `not-found.tsx` / `error.tsx`——这两个是 nextjs 风格的目录级边界文件，默认导出组件而不是 `defineRoute()` 路由。
 - **URL 搜索参数归一化**：零依赖手写解析器 `src/lib/balance/search.ts` 决定 `q/status/sort/view` 的默认值与非法值回落；路由层的 Elysia schema 只做“这是不是字符串”的把关，长度、枚举与回落规则只有这一套，服务端、浏览器与测试共用。
 - **路由 loader 取数**：`src/pages/page.tsx` 的 `.loader()` 直接调用 server-only 数据层（`src/server/balance.server.ts`：TTL 缓存 + single-flight + fixture 降级；缓存过期时在 loader 里 **await** 一次上游刷新），**没有 server function、没有 `/api`**。
-- **路由轨迹增量**：loader 只等 800 ms 的路由种子（超时先渲染骨架），浏览器挂载后轮询同源 `GET /feed/routing/stream`（SSE 长连接）；上游登录 cookie 与打码都留在服务端。
+- **路由轨迹增量**：loader 只等 800 ms 的路由种子（超时先渲染骨架），浏览器挂载后打开一条同源 ws 长连接 `ws(s)://<同源>/feed/routing/stream`（服务端每 300 ms 攒批推一帧纯 JSON，客户端用 partysocket 自动重连）；上游登录 cookie 与打码都留在服务端。
 - **长开页面原地刷新（60 秒一次）**：`src/pages/page.tsx` 的 `useDashboardRefresh` 每 60 秒刷新一轮（页面隐藏时暂停、失败指数退避、上限 120 秒），一轮 = 先 `POST /feed/refresh?reload=0` 让服务端 ISR 条目失效（**不**强制重读上游，余额仍受 30 秒 TTL 保护）+ 再 `router.refresh()` 重跑当前路由 loader 并原地更新组件树（不新增历史、不重置滚动、不丢搜索框输入）。**只调 `router.refresh()` 是不够的**：ISR 条目在 60 秒内是共享缓存，刷出来的还是页面加载时那份快照，浏览器还会按 `stale-while-revalidate` 直接复用上一轮 body——两者叠起来就是“页面每分钟都发请求、显示的数据却一直是一两分钟前”的那个 bug。现在 SPA 数据响应在 `src/server.ts` 里被 `app.wrap()` 改成 `no-store`（文档的 ISR 缓存头不受影响），每一轮拿到的都是这一次渲染的结果。
 - **手动刷新按钮（也算一次更新）**：工具栏右侧的「刷新」按钮先 `POST /feed/refresh`——服务端强制重读一次上游余额（跳过 TTL）并 `revalidatePath('/', 'page')` 清掉首页 ISR 条目——再 `router.refresh()` 原地重跑 loader；完成时把自动更新的 60 秒节奏从头算起，所以不会出现“刚点完几秒又自动刷一次”。`/feed/refresh` 是除 `/feed/routing` 外唯一允许的客户端请求，且它不返回账户数据。
 - **完整文档渲染**：`layout.tsx` 的 `.layout()` 输出完整 `<html>`（head 元信息、宿主主题桥接脚本、body、`<Scripts />`）；页面 `.head()` 只改 `<head>`，不再自己写文档骨架。
@@ -33,10 +33,10 @@
 | 框架 | **@teyik0/furin 0.9.0-alpha.2**：`src/pages` + `nextjs` 风格的 `layout.tsx` / `page.tsx` 文件路由、SSG/ISR/SSR 渲染模式、Bun 构建与单文件编译 |
 | HTTP 服务 | **Elysia 2.0.0-beta.32**：`src/server.ts` 挂 CORS、`/feed/routing` + `/feed/refresh` API、furin 页面与 `--healthcheck` |
 | UI | **React 19.3.1**（真实运行时，无替换）+ Tailwind CSS v4 + Lucide icons |
-| 数据 | 路由 loader + server-only 模块（TTL / single-flight / fixture，过期时等待上游刷新）；浏览器以 SSE 订阅 `/feed/routing/stream`，每 60 秒 `POST /feed/refresh?reload=0` + `router.refresh()`，点「刷新」时 `POST /feed/refresh` + `router.refresh()`（并重置 60 秒节奏） |
+| 数据 | 路由 loader + server-only 模块（TTL / single-flight / fixture，过期时等待上游刷新）；浏览器以同源 ws（`Upgrade: websocket`）订阅 `/feed/routing/stream`，每 60 秒 `POST /feed/refresh?reload=0` + `router.refresh()`，点「刷新」时 `POST /feed/refresh` + `router.refresh()`（并重置 60 秒节奏） |
 | 校验 | Elysia `t`（路由 query）+ Zod 4（上游响应，仅服务端）；URL 归一化零依赖 |
 | 构建 | `furin build --target bun` + `tsc --noEmit` |
-| 测试 | Vitest 5（当前 14 个文件 / 162 个用例） |
+| 测试 | Vitest 5（当前 17 个文件 / 217 个用例） |
 
 ## 快速开始
 
@@ -115,10 +115,10 @@ Bun 启动时会自动读取仓库根目录的 `.env`；平台注入的环境变
 ```text
 src/pages/          文件式路由（nextjs 风格）：layout.tsx（文档外壳）、page.tsx（首页 ISR）、error.tsx / not-found.tsx（目录边界）
 src/server.ts       Elysia 入口：onRequest CORS + 预检、app.wrap() 把 SPA 数据响应改成 no-store、挂 /feed/routing 与 /feed/refresh 与 /feed/upload、启动临时图床清理、挂 furin、--healthcheck
-src/api/routing.ts  GET /feed/routing/stream（SSE 舞台增量，300ms 攒批）
+src/api/routing.ts  ws /feed/routing/stream（websocket() + .ws()：舞台增量广播，300ms 攒批，服务端只留一份定时器与一份序列化）
 src/api/dashboard.ts POST /feed/refresh[?reload=0]（revalidatePath + 按需强制重读上游，no-store）
 src/api/temp-image.ts POST /feed/upload（multipart：file + ttl，验图 → 写 S3 → 落 SQLite，no-store）
-src/server/         server-only 数据层：balance.server.ts、routing.server.ts、reveal.server.ts、temp-image.server.ts（Bun.Image/Bun.hash/Bun.s3 + bun:sqlite + 3 小时清理）
+src/server/         server-only 数据层：balance.server.ts、routing.server.ts、routing-ws.server.ts（ws 广播池：单定时器 / 单游标）、reveal.server.ts、temp-image.server.ts（Bun.Image/Bun.hash/Bun.s3 + bun:sqlite + 3 小时清理）
 src/lib/            纯逻辑：balance/*（schema/derive/format/auth/search）、routing/*（derive/geometry/timeline/types）、temp-image/*（档位/校验/key/URL）、theme.ts
 src/features/       路由文件之外的局部模块：dashboard/*（labels、refresh-request、sort-select 懒加载块）、routing/*（routing.tsx + 纯函数 labels/ghosts/motion/wiring）、temp-image/upload-request.ts（XHR 上传进度）
 src/components/     UI 原语、AppLayout、DefaultCatchBoundary、NotFound
@@ -208,7 +208,7 @@ hero 文案后的「唔……就决定是你啦！」按钮会整页跳出 sandb
 | 路径 | `Cache-Control` | 其他 |
 | --- | --- | --- |
 | `/`、`/?q=…`（ISR） | `public, max-age=0, s-maxage=60, stale-while-revalidate=60` | `ETag`、`Content-Length`、`cache-tag: /`、`x-furin-build-id` |
-| `/feed/routing/stream`（SSE） | `no-cache` | `text/event-stream`，带 Origin 时有 `ACAO: *` |
+| `/feed/routing/stream`（ws 升级） | 101 响应不带缓存头 | `Connection: Upgrade` + `Upgrade: websocket` + `Sec-WebSocket-Accept`；101 上带 Origin 时也有 `ACAO: *`（握手不走 CORS，浏览器不参与判定）。带升级头才是 ws；**不带升级头的普通 GET 返回 404 页面** |
 | `/feed/refresh`（POST） | `no-store` | `application/json`（`ok/reload/fetchedAt/cache/mode`），带 Origin 时有 `ACAO: *`；`?reload=0` 只失效不重读上游 |
 | `/?_furin=data`（SPA 数据，自动刷新打的就是它） | `private, no-store` | `application/x-ndjson`；由 `src/server.ts` 的 `app.wrap()` 改写（框架默认是 `s-maxage=60, stale-while-revalidate=60`，会让浏览器复用上一轮 body） |
 | `/_client/*.js`、`/_client/*.css` | `public, max-age=31536000, immutable`（响应里还拼了一段 `public, max-age=86400`） | `ETag`、`Content-Range`、`x-furin-build-id` |
@@ -227,15 +227,28 @@ hero 文案后的「唔……就决定是你啦！」按钮会整页跳出 sandb
 
   第 1 条必须排在第 2 条之前：如果 Cache Everything 规则把 `/feed/routing` 也纳入缓存并覆盖 Edge TTL，轨迹就会变成 60 秒前的旧数据。
 
+- **反向代理必须透传协议升级**：轨迹是一条 ws 长连接，nginx 需要
+  `proxy_http_version 1.1;`、`proxy_set_header Upgrade $http_upgrade;`、`proxy_set_header Connection "upgrade";`，
+  否则握手拿不到 101（代理会把它当普通 GET 转成 404 或直接 400/502）。`proxy_read_timeout` 只用于读空闲：
+  服务端每 300 ms 一帧、`idleTimeout: 0` 关掉了服务端空闲超时，Bun 的 `sendPings` 默认开着，所以这个值
+  只要大于空闲间隔即可；真正会掐断连接的是「代理侧超时短于 ping 间隔」这类配置。Cloudflare 的 `/feed/*`
+  规则仍保持 **Bypass cache**，并且要允许 WebSocket（默认允许；关掉 WebSockets 的套餐/规则会让轨迹连不上）。
+
 验证（部署后）：
 
 ```bash
 curl -sSI https://<面板域名>/                      | grep -i 'cache-control\|etag'
-curl -sSI 'https://<面板域名>/feed/routing/stream' | grep -i 'cache-control'
 curl -sSI https://<面板域名>/_client/<入口>.js      | grep -i 'cache-control'
+# 轨迹是 ws：`curl -sSI` 对它没有意义（不带升级头只会拿到 404 页面），改成握手探测，预期 101
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' \
+  -H "Sec-WebSocket-Key: $(head -c 16 /dev/urandom | base64)" \
+  'https://<面板域名>/feed/routing/stream'
 ```
 
-预期：首页 `public, max-age=0, s-maxage=60, stale-while-revalidate=60` + `ETag`；轨迹接口 `no-store`；`/_client/*` 一年 `immutable`。
+预期：首页 `public, max-age=0, s-maxage=60, stale-while-revalidate=60` + `ETag`；`/_client/*` 一年 `immutable`；
+轨迹接口握手返回 `101`（`Upgrade: websocket` + `Sec-WebSocket-Accept`），不带升级头时返回 `404`。
 
 ### 首屏字节（构建产物实测，未压缩）
 
@@ -272,7 +285,7 @@ src/pages/page.tsx  .loader()             （服务端执行；客户端导航�
   -> parseDashboardSearch(search)          （归一化，无运行时依赖）
   -> applyDashboardFilters(payload, filters)（q/status/sort/view 都是本地 state，本地过滤，不发请求）
 浏览器
-  -> GET /feed/routing/stream           （SSE 长连接；300ms 攒批；no-cache）
+  -> ws(s) /feed/routing/stream            （ws 长连接；300ms 攒批；一帧一条纯 JSON；断线自动重连）
   -> POST /feed/refresh?reload=0 每 60s     （只清 ISR 条目，不强制重读上游）
   -> router.refresh()                      （重跑当前路由 loader 原地更新；无历史记录）
   -> POST /feed/refresh                    （点「刷新」时：跳过 TTL 强制重读上游 + revalidatePath 清 ISR）
@@ -281,7 +294,7 @@ src/pages/page.tsx  .loader()             （服务端执行；客户端导航�
 
 - **为什么 loader 可以直接 import `src/server/**`**：furin 构建时会把页面模块的 `loader` / `head` / `config` 从浏览器包剥离（`strip-plugin`），只有页面组件本身进客户端；`src/server/**` 又带 server-only 标记，因此不会泄漏。验收脚本会扫产物确认。
 - **缓存与降级（`balance.server.ts`）**：TTL 内直接命中；TTL 过期或没有缓存时，loader **等这次上游读取完成再返回**（成功即 `cache: 'miss'`）。页面层的“旧数据先返回、后台换新”只由 furin ISR 的 `revalidate: 60` 负责，服务端不再重复实现一层 SWR。上游失败永不 reject：先退到上一份缓存（`cache: 'stale'` + `source.warning`），没有缓存再退到内置 fixture。并发请求共享同一次上游读取（single-flight）。
-- **轨迹（`routing.server.ts`）**：上游 web 只用 HttpOnly cookie 认人，`/api` 不带 CORS，浏览器在 opaque origin 里既发不出 cookie 也读不到响应，所以登录、轮询、打码全在服务端；同一 `after` 的并发轮询合并成一次上游请求。
+- **轨迹（`routing.server.ts` + `routing-ws.server.ts`）**：上游 web 只用 HttpOnly cookie 认人，`/api` 不带 CORS，浏览器在 opaque origin 里既发不出 cookie 也读不到响应，所以登录、增量读取、打码全在服务端；读取由 `routing-ws.server.ts` 的**单个** 300 ms 定时器驱动，一份序列化结果广播给所有在线连接（浏览器侧不再轮询），没有连接时定时器停表并清游标。
 - **密钥**：`BALANCE_API_KEY` / `GATEWAY_WEB_KEY` 只在 Bun 服务端进程读取，不进入客户端 bundle、不出现在页面里。配置了 URL 但缺少 Key 时不会发出未认证请求，直接回退示例数据并提示。
 - **打码**：账户身份在 `toAccountView()` 里变成等长 `*`，provider / 客户端名变成 `k…` / `agent-…` 哈希 token，只有脱敏值会被序列化到客户端；账户名（WorkBuddy 等）与渠道分组标题不参与打码。
 
@@ -304,7 +317,7 @@ src/pages/page.tsx  .loader()             （服务端执行；客户端导航�
 ## 测试与验收
 
 ```bash
-bun run test          # Vitest：14 个文件 / 151 个用例（搜索归一化、格式化、打码、派生聚合、额度窗口口径归一化、轨迹几何/时间轴/动效/幽灵收尾、主题桥接、余额缓存再生成/强制刷新、自动/手动刷新两种失效模式、数据年龄）
+bun run test          # Vitest：17 个文件 / 217 个用例（搜索归一化、格式化、打码、派生聚合、额度窗口口径归一化、轨迹几何/时间轴/动效/幽灵收尾/ws 帧解析、主题桥接、iframe 嵌入策略、图床档位与路径、余额缓存再生成/强制刷新、自动/手动刷新两种失效模式、数据年龄）
 bun run typecheck     # tsc --noEmit
 bun run build         # furin build --target bun && tsc --noEmit
 bun run verify        # bun scripts/verify.mjs：需先 build，再起 127.0.0.1:3210 做 SSR/打码/泄漏/路由/CORS 断言

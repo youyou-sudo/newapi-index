@@ -20,6 +20,7 @@ import {
   type NodeTypes,
 } from '@xyflow/react'
 import { Activity, Waypoints } from 'lucide-react'
+import PartySocket from 'partysocket'
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect, useReducer, type CSSProperties } from 'react'
 import { Skeleton } from '~/components/ui/skeleton'
 import { expireGhosts, syncGhosts, type GhostTrip, type KnownTrip } from '~/features/routing/ghosts'
@@ -116,15 +117,21 @@ function parseTime(iso: string | undefined): number {
 /**
  * 订阅路由轨迹。
  *
- * 首屏那一条由首页 loader 拿好（SSR 也要有内容），挂载后打开一条 SSE 长连接
+ * 首屏那一条由首页 loader 拿好（SSR 也要有内容），挂载后打开一条同源 ws 长连接
  * `/feed/routing/stream`（不做成 server function：这条路径只是转发攒批帧）。服务端
- * 每 300ms 读一次上游增量攒一帧推过来，前端按 `id` 合并进同一个 Map——上游每次
+ * 每 300ms 读一次上游增量、攒成一帧推过来，前端按 `id` 合并进同一个 Map——上游每次
  * 更新（多一次尝试、结束）都会重发整条路由，所以“新的覆盖旧的”就够了。
- * 页面切到后台时 close() 断开连接省流量，切回前台重新建连，从服务端停住的
- * `seq` 继续读增量，不漏新请求。
+ *
+ * 为什么是 ws 而不是 SSE：页面会被 new-api 的 sandbox iframe 嵌（opaque origin，
+ * Origin: null），ws 没有 CORS 那一层；面板走 https 时连接也必须是 wss（明文 ws 会被
+ * 浏览器按混合内容拦掉）。连接用 partysocket，自带指数退避重连。
+ *
+ * 页面切到后台时 close() 断开连接省流量——partysocket 的 close() 会同时把自动重连
+ * 关掉，所以后台不会自己又连回去；切回前台**新建**一个实例重新建连（已 close 的实例
+ * 不会自己醒），从服务端停住的 `seq` 继续读增量，不漏新请求。
  */
 export function useRoutingStream(seed: RoutingFeed | undefined): {
-  /** 最近一份完整数据；种子缺失时在第一帧 SSE 返回前是 undefined。 */
+  /** 最近一份完整数据；种子缺失时在第一帧 ws 帧返回前是 undefined。 */
   feed: RoutingFeed | undefined
   view: RoutingView
   source: RoutingSourceInfo
@@ -156,7 +163,7 @@ export function useRoutingStream(seed: RoutingFeed | undefined): {
   }, [seed])
 
   useEffect(() => {
-    let stream: EventSource | null = null
+    let socket: PartySocket | null = null
 
     const merge = (incoming: RoutingFeed) => {
       const snapshot = incoming.snapshot
@@ -192,26 +199,52 @@ export function useRoutingStream(seed: RoutingFeed | undefined): {
       setLive(batch.source.state === 'connected')
     }
 
-    const connect = () => {
-      if (stream || document.hidden) return
-      stream = new EventSource('/feed/routing/stream')
-      stream.onmessage = (event) => {
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(event.data) as unknown
-        } catch {
-          // 一帧坏数据不拖垮连接：丢这一帧，下一帧接着来。
-          return
-        }
-        const batch = parseRoutingStageBatch(parsed)
-        if (batch) applyBatch(batch)
+    /** 一帧就是一个完整 JSON 对象（服务端攒批后的 `RoutingStageBatch`）。 */
+    const onMessage = (event: MessageEvent) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(String(event.data)) as unknown
+      } catch {
+        // 一帧坏数据不拖垮连接：丢这一帧，下一帧接着来。
+        return
       }
-      stream.onerror = () => setLive(false)
+      const batch = parseRoutingStageBatch(parsed)
+      if (batch) applyBatch(batch)
+    }
+
+    /**
+     * 连接掉了（error / close）：先按“没连上游”显示。
+     *
+     * 不用自己排重连——partysocket 会退避重连；重连成功后服务端照旧推帧，第一帧的
+     * `source.state` 会把 `live` 重新置位，所以这里只降不升。
+     */
+    const onDown = () => setLive(false)
+
+    const connect = () => {
+      if (socket || document.hidden) return
+      socket = new PartySocket({
+        // host 只认“主机[:端口]”：partysocket 自己会剥掉协议前缀与结尾的 `/`。
+        host: window.location.host,
+        // basePath 以 `/` 开头 partysocket 会直接抛错；路径与原来的 SSE 完全一致。
+        basePath: 'feed/routing/stream',
+        // 默认规则靠主机名前缀猜（localhost / 内网段 → ws），代理域名会被猜成 wss：
+        // 直接按页面协议定，https 面板一定是 wss（否则浏览器按混合内容拦掉）。
+        protocol: window.location.protocol === 'https:' ? 'wss' : 'ws',
+        // 纯下行，不调用 send()：把发送队列关掉，断线期间不会攒下永远发不出去的帧。
+        maxEnqueuedMessages: 0,
+        // 断开后 1s 起退避、最多 10s 一次：上游本来就是 300ms 一拍，重连不必更密。
+        minReconnectionDelay: 1_000,
+        maxReconnectionDelay: 10_000,
+      })
+      socket.addEventListener('message', onMessage)
+      socket.addEventListener('error', onDown)
+      socket.addEventListener('close', onDown)
     }
 
     const disconnect = () => {
-      stream?.close()
-      stream = null
+      // close() 同时把 _shouldReconnect 关掉：不手动重连，后台就真的静默。
+      socket?.close()
+      socket = null
     }
 
     // 切后台断开、切回前台重连：后台攒下来的增量不补推，服务端 afterSeq 停在断开那拍，
@@ -271,8 +304,8 @@ function trim(map: Map<number, RoutingRoute>): void {
  * 首页里的一块“请求路径”图：只看图，不列请求。
  *
  * 数据通路：loader 的种子负责首屏（SSR 输出因此总是确定的形状，没有瀑布），
- * 挂载后由 useRoutingStream 打开一条 `/feed/routing/stream` SSE 长连接，服务端
- * 每 300ms 攒一批舞台增量推过来合并。种子缺失时先画骨架，第一帧回来就换成真的舞台。
+ * 挂载后由 useRoutingStream 打开一条同源 `/feed/routing/stream` ws 长连接（partysocket），
+ * 服务端每 300ms 攒一批舞台增量推过来合并。种子缺失时先画骨架，第一帧回来就换成真的舞台。
  *
  * 身份默认在服务端就被抹成 ***，这里只把它画成高斯模糊的样子；本机调试
  * （revealed: true）时数据源会带真实账号与 provider，卡片直接显示原文，

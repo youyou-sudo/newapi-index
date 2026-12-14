@@ -14,7 +14,7 @@
   codegraph，确实要文本搜索时一条 grep 解决。
 - **修改尽量落在这几处**：
   - 前端：`src/pages/page.tsx`（`/` 路由 + 页面全部 UI）、`src/features/routing/routing.tsx`（请求路径区块）；
-  - 后端：`src/api/dashboard.ts`（`POST /feed/refresh`）、`src/api/routing.ts`（`GET /feed/routing`）；
+  - 后端：`src/api/dashboard.ts`（`POST /feed/refresh`）、`src/api/routing.ts`（`ws('/feed/routing/stream')`）；
   - 纯逻辑：`src/lib/balance/*`、`src/lib/routing/*`。
 - **不要为了“更清晰”再拆文件**：单路由文件 1000–1500 行是预期状态；新增子组件、类型、hook 一律内联。
 - **不要新建 barrel 文件**（`index.ts` 的 `export *` 转发）。全仓库没有 barrel，导入一律直连具体文件；
@@ -22,8 +22,9 @@
 - **区块顺序固定**（路由/大文件内）：`// === Types ===` → `// === Mutations ===` → `// === Route ===` →
   `// === Subcomponents ===`。改代码时先按锚点定位，不要靠行号。
 - **验证只跑 `bunx tsc --noEmit`**。除非用户明确要求，不要跑 `furin build`、`bun run verify`（两者都要构建产物）。
-- **数据只有一条通路**：路由 loader。客户端只允许两条网络请求 —— `GET /feed/routing/stream` SSE（取数）
-  与 `POST /feed/refresh`（只失效服务端缓存）。新增 `fetch` 一律视为设计错误。
+- **数据只有一条通路**：路由 loader。客户端只允许一条同源 ws 长连接 —— `ws(s)://<同源>/feed/routing/stream`
+  （取数；服务端每 300ms 攒批推一帧纯 JSON）与一条 `POST /feed/refresh`（只失效服务端缓存）。
+  新增 `fetch` 一律视为设计错误；也不要用 `EventSource`（SSE 已整体换成 ws）。
 - **改了标签/格式化/派生逻辑**，对应纯函数模块的测试就是验收口径：`bun run test`（vitest）。
 
 ## Repo Map
@@ -31,7 +32,7 @@
 ```text
 src/server.ts                      Elysia 入口：CORS/预检、SPA 数据 no-store、挂 /feed/* 与 furin、--healthcheck
 src/api/dashboard.ts               POST /feed/refresh：revalidatePath + 按需强制重读上游（no-store）
-src/api/routing.ts                 GET /feed/routing/stream：SSE 舞台增量（300ms 攒批）
+src/api/routing.ts                 ws /feed/routing/stream：舞台增量广播（websocket() + .ws()，300ms 攒批）
 src/pages/page.tsx                 '/' 路由：defineRoute 链 + loader + 页面全部局部 UI（Types/Mutations/Route/Subcomponents）
 src/pages/layout.tsx               根布局（ssg）：<html>/head/主题桥接脚本/<Scripts>
 src/pages/error.tsx                错误边界（展示层已内联）
@@ -40,7 +41,7 @@ src/features/dashboard/labels.ts   账户/窗口/缓存标签的纯函数（有�
 src/features/dashboard/refresh-request.ts  客户端 refresh 的唯一出口（/feed/refresh，有测试）
 src/features/dashboard/sort-select.tsx     排序下拉的 SSR 降级按钮 + 触发器常量（懒加载触发器）
 src/features/dashboard/sort-select-impl.tsx Radix Select 实现（异步 chunk，别并回首屏）
-src/features/routing/routing.tsx   请求路径区块：section + 轮询 + 舞台渲染（Types/Mutations/Route/Subcomponents）
+src/features/routing/routing.tsx   请求路径区块：section + ws 订阅 + 舞台渲染（Types/Mutations/Route/Subcomponents）
 src/features/routing/labels.ts     轨迹文案纯函数（有测试）
 src/features/routing/ghosts.ts     幽灵轨迹的增减纯函数（有测试）
 src/features/routing/motion.ts     光点运动纯函数（有测试）
@@ -52,7 +53,7 @@ src/lib/host-links.ts              new-api 控制台入口解析
 src/lib/utils.ts                   cn()
 src/components/ui/                 基础 UI 原语（button/card/badge/input/progress/select/skeleton/empty-state）
 src/components/app-layout.tsx      文档外壳（正文 + 页脚）
-src/server/*.server.ts             server-only 数据层：balance / routing / reveal
+src/server/*.server.ts             server-only 数据层：balance / routing / reveal / routing-ws（ws 广播池）
 src/styles/app.css                 Tailwind v4 + oklch 设计令牌
 scripts/verify.mjs                 验收脚本（需要构建产物，默认不跑）
 ```
@@ -113,8 +114,18 @@ import { Link } from '@teyik0/furin/link'
 ### 4. 客户端取数的唯一样子（`src/features/routing/routing.tsx` 的 `useRoutingStream`）
 
 ```ts
-const source = new EventSource('/feed/routing/stream') // 服务端每 300ms 攒批推一帧
+// 服务端每 300ms 攒批推一帧纯 JSON；partysocket 负责断线重连（上限 10s）
+const socket = new PartySocket({
+  host: window.location.host,
+  basePath: 'feed/routing/stream', // 不要以 / 开头：partysocket 会直接抛错
+  protocol: window.location.protocol === 'https:' ? 'wss' : 'ws',
+  maxEnqueuedMessages: 0,          // 断线期间不攒上行消息（这条链路本来就不上行）
+})
 ```
+
+切后台时 `socket.close()`（连自动重连一起停），切回前台新建实例重连；服务端对新连接先补推
+最近一帧，所以重连后舞台不会空等。别改回 `EventSource`：这条链路只往一个方向推，一帧一条消息，
+没有 `data: ...\n\n` 的逐行切包，也没有半截帧要重放。
 
 ### 5. server-only 边界
 

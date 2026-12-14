@@ -2,13 +2,13 @@
 
 验收矩阵由 [scripts/verify.mjs](scripts/verify.mjs) 执行：**41 项断言**（编号 C01–C42，C37 历史上就没有，因此实际 41 条）。本文档说明矩阵断言什么、怎么跑、哪些意图不能变，以及本轮文档核对时手工实测到的证据。
 
-**最近一次定稿轮（2026-10-30，构建 `5bd83db3de6b`）：`bun run build && bun run verify` → PASS 41 / FAIL 0（含 C40 过期缓存 awaited 刷新、C41 手动刷新让 ISR 失效、C42 60 秒自动刷新拿到的 SPA 数据不可缓存）。**（2026-10-29 一轮为 PASS 40 / FAIL 0，C42 加入前。）
+**最近一次定稿轮（SSE → ws 改造后，2026-12-14，构建 `d0707ff78d40`）：`bun run build && bun run verify` → PASS 41 / FAIL 0（含 C40 过期缓存 awaited 刷新、C41 手动刷新让 ISR 失效、C42 60 秒自动刷新拿到的 SPA 数据不可缓存；C38 已改为 ws 口径：普通 GET 404 + Bun 原生 WebSocket 握手 + 首帧 batch 校验；C04 单测门槛同轮从 162 抬到实测的 217 / 17 文件）。**（断言总数不变，仍是 41 条；2026-10-29 一轮为 PASS 40 / FAIL 0，C42 加入前。）
 
 - 运行时：**Bun 1.4.4**，构建命令 `furin build --target bun`，产物根目录 `.furin/build/`。
 - 服务端入口：`.furin/build/bun/server.js`（与 `bun run start` 同一个文件）；**必须先 `bun run build`**，产物缺失时脚本直接失败并提示。
 - 验证端口：`VERIFY_PORT=3210`（主服务，fixture 模式 + sentinel key）、`VERIFY_ENV_PORT=3211`（隔离 `.env` 探针）、`VERIFY_LIVE_PORT=3212`（mock 上游）、`VERIFY_NO_KEY_PORT=3213`（缺 Key 探针）、`VERIFY_REFRESH_PORT=3214`（过期缓存刷新探针，mock 上游每次响应都不同）。
 - 验收期间 **仓库 `.env` 逐字节不变**（C31 用快照比对）；`.env.example` 的 `BALANCE_API_URL` / `BALANCE_API_KEY` 保持空值。
-- 单测门槛：**≥ 162 个用例 / 14 个文件**（只增不减；包含 `src/server/__tests__/balance-cache.test.ts` 的缓存再生成 + 手动强制刷新用例、`formatAge` 的数据年龄用例、轨迹幽灵收尾的 `ghosts.test.ts`、自动/手动刷新两种失效模式的 `src/features/dashboard/__tests__/refresh-request.test.ts`，以及额度窗口口径归一化的 `quota window normalisation` / `quota number formatting` 用例，和中转站钱包余额、无限额度、纯文字窗口的 “wallet and balance-only cards” / “balance payload schema” 用例）。
+- 单测门槛：**≥ 217 个用例 / 17 个文件**（只增不减；包含 `src/server/__tests__/balance-cache.test.ts` 的缓存再生成 + 手动强制刷新用例、`formatAge` 的数据年龄用例、轨迹幽灵收尾的 `ghosts.test.ts`、自动/手动刷新两种失效模式的 `src/features/dashboard/__tests__/refresh-request.test.ts`，以及额度窗口口径归一化的 `quota window normalisation` / `quota number formatting` 用例，和中转站钱包余额、无限额度、纯文字窗口的 “wallet and balance-only cards” / “balance payload schema” 用例；另有 iframe 嵌入策略的 `src/lib/__tests__/embed-policy.test.ts`、图床档位/桶内路径/公开 URL 的 `src/lib/temp-image/__tests__/upload.test.ts`、ws 帧解析的 `src/lib/routing/__tests__/compact.test.ts`）。
 - **CI 已把 `bun run verify` 作为门禁**：`.github/workflows/build-deploy.yml` 的 `quality` 任务只做一次生产构建——`bun run build`（furin build + `tsc --noEmit`）→ `bun run verify`（其 C04 内部会跑 `bun run test`），任一步失败整条流水线失败（镜像不会构建、不会部署）；单文件编译由镜像构建阶段完成，不与验收重复。
 
 ## 1. 怎么跑
@@ -16,7 +16,7 @@
 ```bash
 bun install --frozen-lockfile
 bun run typecheck        # tsc --noEmit
-bun run test             # vitest run：14 文件 / 151 用例
+bun run test             # vitest run：17 文件 / 217 用例
 bun run build            # furin build --target bun && tsc --noEmit
 bun run verify           # bun scripts/verify.mjs（内部会再跑一遍 bun run test）
 ```
@@ -42,7 +42,7 @@ VERIFY_PORT=3401 VERIFY_ENV_PORT=3402 VERIFY_LIVE_PORT=3403 VERIFY_NO_KEY_PORT=3
 | 启动与冒烟 | C01 | 产物存在、服务在 3210 就绪（fixture 强制、sentinel key）；就绪探测走 HTTP（首页或 `/_furin/health/ready`） |
 | 仓库状态 | C02 | `bun@1.4.4`、`bun.lock`、Bun 脚本；依赖含 `@teyik0/furin` 与 `elysia`，**不含**旧框架依赖；根目录有 `bunfig.toml` + `furin.config.ts`，且显式断言旧框架的构建配置文件不存在；`dev` 脚本以 `bun` 开头且指向 `src/server.ts` |
 | 运行时与产物 | C03 | Bun 版本、`.furin/build/manifest.json` 可解析（`targets` 含 `bun`、`buildId` 非空）、响应头 `x-furin-build-id` 与 manifest 的 `buildId` 一致、服务进程是 bun |
-| 单测 | C04 | 脚本自己跑 `bun run test`，要求 **≥ 151** 个用例（14 个文件）通过 |
+| 单测 | C04 | 脚本自己跑 `bun run test`，要求 **≥ 217** 个用例（17 个文件）通过 |
 | 完整文档 | C05 | `<!DOCTYPE html>`、`<html lang>`、head/body、标题；ISR 响应带 `ETag` + `Content-Length`（也接受 chunked），不再强制 chunked |
 | 无残留 | C06 | 文档首块是 doctype、结尾是 `</html>`，没有旧功能（用量洞察等）的标记或文案 |
 | 主题与样式 | C07 | head 里有主题桥接脚本（`themeMode` / `prefers-color-scheme` / `window.parent` / `?theme=`），**不出现 `localStorage`**；CSS 是外链 `/_client/*.css`（200 + `text/css`），含 `--font-ui-sans` 与 `@layer`，不含 `@font-face` / `Public Sans` / 品牌词；文档内 `<style` 计数为 0 |
@@ -55,15 +55,15 @@ VERIFY_PORT=3401 VERIFY_ENV_PORT=3402 VERIFY_LIVE_PORT=3403 VERIFY_NO_KEY_PORT=3
 | 退出 | C21 | 主服务与探针都停止、端口释放、pid 消失 |
 | 首页文案/布局 | C22 / C23 / C24 | h1 唯一 + hero 文案与顺序（标题 → 欢迎语 → 叙事段落 → 高亮召唤语 → 契约提示 → 进入按钮）；按钮带 `data-hero-cta`、链接 new-api 控制台且 `target="_top"`；section 顺序 hero < 搜索表单 < 账户卡 < 用量概览；没有 `<nav>` / `sticky top-0` / 主题开关 |
 | 本地搜索 | C25 / C36 | 表单 `role="search" action="/" method="get"` + 隐藏 `status/sort/view`；`/?q=…` 与 `/?status=error` 由服务端用同一套本地过滤逻辑渲染首屏结果；输入即筛：`onChange` 只改本地搜索词、不 `navigate`、不发请求；筛选（status/sort/view）点击只改本地 state；工具栏/页面里没有 `navigate` / `resetScroll`（搜索与清除筛选都不导航） |
-| 客户端请求边界 | C26 | 客户端只允许两条网络请求：`routing.tsx` 的 `useRoutingStream`（`/feed/routing`）（取数）与 `refresh-request.ts` 的 `POST /feed/refresh`（只让服务端失效缓存、不取数据）；其它源码不出现 `fetch(` / `axios` / `useSWR`。另断言 `src/pages/page.tsx` 的 `useDashboardRefresh` 存在、调用 `router.refresh()`、且不含 `fetch(`（页面数据刷新走路由，不走第二条数据通路）；**节奏固定 60 秒**（`DASHBOARD_REFRESH_INTERVAL_MS = 60_000`）；**自动刷新必须先 `requestServerRefresh({ reloadUpstream: false })` 让 ISR 条目失效**（只调 `router.refresh()` 会命中 60 秒旧条目），且 `refresh-request.ts` 里确实有 `reload=0` 这个非强制模式；**手动刷新要重置节奏**（`restartCadence`）；搜索与筛选分别走 `onQueryChange` / `onFilterChange` 本地回调，工具栏与页面都不再有导航 |
+| 客户端请求边界 | C26 | 客户端只允许一条同源 ws 长连接 + 一条缓存失效请求：`routing.tsx` 的 `useRoutingStream` 必须是 `new PartySocket(` + `basePath: 'feed/routing/stream'`（取数；源码里不能再出现 `EventSource`，也不能 `fetch(` / `/feed/routing?after=`），`refresh-request.ts` 负责 `POST /feed/refresh`（只让服务端失效缓存、不取数据）；其它源码不出现 `fetch(` / `axios` / `useSWR`。另断言 `src/pages/page.tsx` 的 `useDashboardRefresh` 存在、调用 `router.refresh()`、且不含 `fetch(`（页面数据刷新走路由，不走第二条数据通路）；**节奏固定 60 秒**（`DASHBOARD_REFRESH_INTERVAL_MS = 60_000`）；**自动刷新必须先 `requestServerRefresh({ reloadUpstream: false })` 让 ISR 条目失效**（只调 `router.refresh()` 会命中 60 秒旧条目），且 `refresh-request.ts` 里确实有 `reload=0` 这个非强制模式；**手动刷新要重置节奏**（`restartCadence`）；搜索与筛选分别走 `onQueryChange` / `onFilterChange` 本地回调，工具栏与页面都不再有导航 |
 | 认证 | C27 / C28 / C29 / C30 | `BALANCE_API_KEY` 默认 Bearer（已有 `Bearer ` 前缀时不重复）；mock 上游恰好收到 **1** 次请求且带正确头，live 模式渲染打码数据；缺 Key 时 **0** 次上游请求 + fixture 警告；旧命名与密钥在文档/产物/源码里都不出现 |
 | `.env` 保持 | C31 | 仓库 `.env` 运行前后 SHA-256 一致；扫描时排除运行时 `.env` |
 | 名称可见性 | C32 | provider slug、icon、`provider:"workbuddy"` 等字段可见（名称/渠道不参与打码） |
 | 打码范围 | C33 | 只有用户身份被打码，provider/名称/套餐保持可读（与 README「账号打码规则」一致） |
-| furin 契约 | C34 | `package.json` 有 `@teyik0/furin` + `elysia` 且无旧框架；`src/server.ts` 有 `furin({ pagesDir: './src/pages', style: 'nextjs' })` 与 `export default app`；`src/pages/page.tsx` 有 `defineRoute('/')` / `mode: 'isr'` / `revalidate: 60` / `.loader(` / `.head(`；`src/pages/layout.tsx` 有 `defineRootRoute()` / `<HeadContent` / `<Scripts`；`src/api/routing.ts` 提供 `/feed/routing` |
+| furin 契约 | C34 | `package.json` 有 `@teyik0/furin` + `elysia` 且无旧框架；`src/server.ts` 有 `furin({ pagesDir: './src/pages', style: 'nextjs' })` 与 `export default app`；`src/pages/page.tsx` 有 `defineRoute('/')` / `mode: 'isr'` / `revalidate: 60` / `.loader(` / `.head(`；`src/pages/layout.tsx` 有 `defineRootRoute()` / `<HeadContent` / `<Scripts`；`src/api/routing.ts` 注册 `/feed/routing/stream` 的 **ws 路由**（含 `websocket` 与 `.ws(`，且不再出现 `text/event-stream`） |
 | 路由数据 | C35 | 首页 `<script id="__FURIN_DATA__">` 的 JSON 可解析、`query` 里 `q` 为空（或缺省）、路径为 `/`；`/?q=open` 的 `q` 为 `open` 且计数为 1/4；两种页面都有 `data-ssr-dashboard` |
 | 本地搜索（静态） | C36 | 见上「本地搜索」；另断言工具栏源码里没有 `setTimeout` / `debounce`、`onChange` 直接写本地搜索词、页面用 `useState(search.q)` 持有搜索词并调用 `applyDashboardFilters(dashboard.accounts, filters)` |
-| CORS / sandbox iframe | C38 | `OPTIONS` → 204 + `ACAO: *` + 允许 GET（回显 `access-control-request-headers`）；带 `Origin` 的文档、`/_client/*.js` 静态资源、`/feed/routing/stream`（SSE）都带 ACAO，并暴露 `x-furin-build-id`；轨迹流 `cache-control` 为 `no-cache` |
+| CORS / sandbox iframe | C38 | `OPTIONS` → 204 + `ACAO: *` + 允许 GET（回显 `access-control-request-headers`）；带 `Origin` 的文档与 `/_client/*.js` 静态资源都带 ACAO，并暴露 `x-furin-build-id`；轨迹改判 ws：`/feed/routing/stream` 的**普通 GET 必须是 404 页面**（不再是 200 事件流、不带 `text/event-stream`），随后用 Bun 原生 `WebSocket` 真握手一次——`open` 事件必须触发，超时内必须收到至少一帧，帧能 `JSON.parse` 且是合法 batch（`rows` / `feed` / `source` 三键，`source.state` 为字符串） |
 | 更新时间 | C39 | 每个 `readAt` 恰好渲染一个 `<time dateTime>`，值与 payload 一致，标签等于 `Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Shanghai' })` |
 | 过期缓存刷新 | C40 | 独立 mock 上游 + TTL=1s + 两个不同 ISR URL（`/`、`/?q=open`）：首个 live 页面 `source.cache === 'miss'` 且恰好 1 次上游；等过期后第二次 loader 必须 awaited 刷新——上游请求 ≥ 2、新页面仍为 `miss`（从 `__FURIN_DATA__.dashboard.source.cache` 读，不能是 `stale`）、`source.fetchedAt` 前进、HTML 渲染新的 `data[3].balance` marker 且不再出现旧 marker、健康路径没有 stale / 上游失败 badge；探针端口与子进程在 `finally` 清理并断言释放 |
 | 手动刷新 | C41 | 静态断言 `src/api/dashboard.ts` 注册 `/feed/refresh`、调用 `reloadBalanceSnapshot()` 与 `revalidatePath()`，客户端 `refresh-request.ts` 指向该接口、工具栏有 `onRefresh`；运行时 `POST /feed/refresh` → 200 `{ok:true, mode, cache}` + `cache-control: no-store`；随后 `GET /` 仍 200 且重新渲染 `4 / 4`（ISR 条目被清掉后能再生成） |
@@ -99,24 +99,24 @@ VERIFY_PORT=3401 VERIFY_ENV_PORT=3402 VERIFY_LIVE_PORT=3403 VERIFY_NO_KEY_PORT=3
 | `OPTIONS /` + 预检头 | 204 + `ACAO: *` + `Access-Control-Allow-Methods: GET,HEAD,POST,OPTIONS` + 回显 `access-control-request-headers` + `Max-Age: 600` |
 | `GET /_client/*.css` / `*.js` | 200 `text/css` / `text/javascript`；`Cache-Control: public, max-age=31536000, immutable, public, max-age=86400`；带 Origin 时有 ACAO |
 | `GET /public/<静态文件>` | 200，`Cache-Control: public, max-age=86400`（public 资源的前缀是 `/public/`，不是根路径） |
-| `GET /feed/routing/stream`（SSE） | 200 `application/json` + `Cache-Control: no-store`；带 Origin 时带 ACAO |
+| `GET /feed/routing/stream`（ws） | 不带升级头 → **404 页面**（`text/html`，无 `Cache-Control`、无 `text/event-stream`）；带 `Connection: Upgrade` + `Upgrade: websocket` → **101** + `Connection: Upgrade` + `Sec-WebSocket-Accept`，随后每 300 ms 一帧纯 JSON batch（`rows` / `feed` / `source`，无 `data:` 包装） |
 | `GET /api/foo`、`/providers/x`、`/settings`、`/nope` | 全部 404；404 页面不带 `Cache-Control` |
 | `GET /_furin/health/live`、`/_furin/health/ready` | 均 200 |
 | 压缩 | `GET /` 带 `Accept-Encoding: gzip, br` 时**没有** `Content-Encoding` / `Vary`——源站不压缩，交反向代理 |
 | 打码形态（fixture 4 账户） | 页面显示 `显示 4 / 4 个账户`，序列化 `user` 为等长 `*`（11 / 9 / 22 / 23 个星号），无原始身份；标题 `余额面板 · 4 个账户` 来自页面 `.head()` |
 | 页面框架数据 | 文档里是 `<script id="__FURIN_HEAD__">` 与 `<script id="__FURIN_DATA__">` 的普通 JSON；没有内联 `<style>`，CSS 是 `<link rel="stylesheet">` 外链 |
-| 单测 | `bun run test` → 14 文件 / **162 passed**（theme 11、geometry 22、timeline 18、routing-derive 20、balance-derive 33、motion 6、ghosts 8、wiring 4、dashboard-labels 6、search 10、server balance-cache 9、refresh-request 3、routing-labels 6、host-links 5） |
+| 单测 | `bun run test` → 17 文件 / **217 passed**（balance-derive 36、embed-policy 28、geometry 24、routing-derive 20、timeline 18、temp-image upload 11、search 11、theme 11、server balance-cache 9、compact 8、host-links 8、ghosts 8、motion 6、routing-labels 6、dashboard-labels 6、wiring 4、refresh-request 3） |
 | 自动刷新节奏（60 秒）+ 手动刷新也算一次更新（无头 Chrome + CDP，构建 `5bd83db3de6b`） | 页面加载后 t≈60.3 s 自动刷新（`POST /feed/refresh?reload=0` + `GET /?_furin=data`，`读取于` 前进一分钟）；t≈75 s 点「刷新」立即强制刷新（`POST /feed/refresh` 无 `reload=0`）；下一次自动刷新在 t≈135.3 s（**距点击 60.2 s**，说明节奏被重置，而不是在 t≈120 s 就来），再下一次 t≈195.3 s。标签在每轮之间从 `0–9 秒前更新` 涨到 `59 秒前更新` 后复位。修复前同一探针：标签涨到 `1–2 分钟前更新`，`读取于` 约每 2 分钟才前进一次 |
 
 ## 5. 与旧报告的差异
 
 - 旧版本文档建立在另一套框架之上（旧的构建产物目录、server function、SSR 缓存脱水、内联 CSS、旧的静态资源与函数路径、运行时替换等）。这些章节与证据**全部作废并已删除**，不再作为验收依据。
-- 语义变化的几项：C05 不再强制 chunked（ISR 是 `Content-Length` + `ETag`）；C07 从「内联 CSS」改成「外链 CSS + 无 web font」；C15–C19 的扫描根从旧产物目录换成 `.furin/build`；C26 现在允许两条客户端请求（`/feed/routing` 取数 + `POST /feed/refresh` 失效缓存），并断言搜索与筛选切换都走本地回调、不再导航（工具栏/页面无 `navigate` / `resetScroll`）；C34 / C35 改为 furin 契约与 `__FURIN_DATA__` 断言；C36 从「提交式搜索」改为「本地搜索：输入即筛、不导航、不请求」；C38 改为 furin 的 CORS 契约（暴露 `x-furin-build-id`、轨迹接口 `no-store`）；C26 另追加 `page.tsx` 的 `useDashboardRefresh` 的 `router.refresh()`、`60_000` 节奏与“手动刷新重置节奏（`restartCadence`）”静态断言；C40 新增“过期余额缓存必须 awaited 刷新”的隔离探针；C41 新增“手动刷新让 ISR 失效并重新生成”的断言；C42 新增“60 秒自动刷新拿到的 SPA 数据不可缓存 + `reload=0` 只失效不重读上游”的断言（对应 `app.wrap()` 改写缓存头与 `useDashboardRefresh` 的失效步骤）。
+- 语义变化的几项：C05 不再强制 chunked（ISR 是 `Content-Length` + `ETag`）；C07 从「内联 CSS」改成「外链 CSS + 无 web font」；C15–C19 的扫描根从旧产物目录换成 `.furin/build`；C26 现在允许一条 ws 长连接（`/feed/routing/stream` 取数）+ 一条 `POST /feed/refresh`（失效缓存），并断言搜索与筛选切换都走本地回调、不再导航（工具栏/页面无 `navigate` / `resetScroll`）；C34 / C35 改为 furin 契约与 `__FURIN_DATA__` 断言；C36 从「提交式搜索」改为「本地搜索：输入即筛、不导航、不请求」；C38 改为 furin 的 CORS 契约（暴露 `x-furin-build-id`），轨迹不再按 SSE 断言响应头，而是先证明普通 GET 已是 404、再用原生 WebSocket 真握手一次并校验首帧 batch；C26 另追加 `page.tsx` 的 `useDashboardRefresh` 的 `router.refresh()`、`60_000` 节奏与“手动刷新重置节奏（`restartCadence`）”静态断言；C40 新增“过期余额缓存必须 awaited 刷新”的隔离探针；C41 新增“手动刷新让 ISR 失效并重新生成”的断言；C42 新增“60 秒自动刷新拿到的 SPA 数据不可缓存 + `reload=0` 只失效不重读上游”的断言（对应 `app.wrap()` 改写缓存头与 `useDashboardRefresh` 的失效步骤）。
 - 旧报告里的历史「运行记录」（某次 37/37、38/38 之类的快照）不再保留：它们对应的产物早已不存在，留下来只会误导。当前结果以脚本输出为准。
 
 ## 6. 局限与已知边界
 
-- **HTTP/SSR 级验证**：不跑真实浏览器，因此没有 hydration 警告、滚动位置、键盘焦点、像素级视觉回归的断言；这些靠开发期手工检查与截图。
+- **HTTP/SSR 级验证**：不跑真实浏览器，因此没有 hydration 警告、滚动位置、键盘焦点、像素级视觉回归的断言；这些靠开发期手工检查与截图。轨迹走的是真实 ws：C38 用 Bun 原生 `WebSocket` 真握手一次并读到首帧，但「断线重连、切后台停流量、reconnect 补推」这类浏览器行为仍属手工实测（本轮已人工验证：切后台 0 流量、重连后首帧补推整段轨迹）。
 - **fixture 强制**：真实 relay 与真实网关凭据不参与验收（C20/C28/C29/C40 用隔离 `.env` 与本地 mock 上游代替）；TLS、真实错误码、限流不在范围内。
 - **版本与端口写死**：Bun 版本、端口、依赖名都是断言的一部分，升级时要同步改脚本；断言不写死 ISR 的 `s-maxage`（后台再生成时会变成 0）。
 - **不覆盖 CDN / 代理压缩**：源站本来就压缩不了（§4 实测），压缩正确性属于部署侧验证。

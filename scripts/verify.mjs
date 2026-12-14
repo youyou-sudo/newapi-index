@@ -12,7 +12,9 @@
  * fixture mode, runs the acceptance checks, always kills its child, and exits
  * non-zero on any FAIL-level assertion. A temporary Bun server on 3211 proves
  * .env auto-loading without touching the main server. Isolated live-relay probes
- * run on 3212/3213/3214 with their own mock upstream (C28/C29/C40).
+ * run on 3212/3213/3214 with their own mock upstream (C28/C29/C40). C38 opens a
+ * real WebSocket (Bun's native client) against /feed/routing/stream and asserts
+ * an upgraded handshake plus at least one JSON batch frame.
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
@@ -182,6 +184,52 @@ function portListening(port, timeoutMs) {
     socket.once('connect', () => finish(true))
     socket.once('timeout', () => finish(false))
     socket.once('error', () => finish(false))
+  })
+}
+
+// 路由轨迹是一条同源 ws 长连接：用 Bun 原生 WebSocket 真的握手一次，确认升级成功
+// （open 事件）并在超时内收到至少一帧。帧就是 JSON 本身，没有 SSE 的 `data: ...\n\n`
+// 包装，所以这里直接 JSON.parse，不需要再按行切包。
+function probeRoutingWebSocket(timeoutMs) {
+  return new Promise((resolve) => {
+    const url = 'ws://' + HOST + ':' + PORT + '/feed/routing/stream'
+    const started = Date.now()
+    const frames = []
+    let opened = false
+    let socket = null
+    let settled = false
+    const finish = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        socket.close()
+      } catch {
+        // 已经关掉/还没握上的连接再 close 会抛：探针只关心结果，忽略。
+      }
+      resolve({ url: url, opened: opened, ms: Date.now() - started, frames: frames, error: error || null })
+    }
+    const timer = setTimeout(() => {
+      finish(frames.length === 0 ? 'no frame within ' + timeoutMs + 'ms' : null)
+    }, timeoutMs)
+    try {
+      socket = new WebSocket(url)
+    } catch (error) {
+      finish(error instanceof Error ? error.message : String(error))
+      return
+    }
+    socket.addEventListener('open', () => {
+      opened = true
+    })
+    socket.addEventListener('message', (event) => {
+      frames.push(String(event.data))
+      // 一帧就够：这里验的是“连上了并能收到合法 batch”，不是推送节奏。
+      finish(null)
+    })
+    socket.addEventListener('error', () => finish('ws error event'))
+    socket.addEventListener('close', (event) => {
+      if (frames.length === 0) finish('closed before any frame (code ' + event.code + ')')
+    })
   })
 }
 
@@ -682,8 +730,13 @@ async function runChecks() {
     // 重置文案 +4（src/features/dashboard/__tests__/labels.test.ts），
     // 中转站钱包余额 / 无限额度 / 纯文字窗口 +8（含 windows: null 兜底），
     // 货币符号与 left of 剩余口径 +2（OpenKodo 的美元额度），
-    // 现在是 162 / 14 个文件。以后加测试必须同步抬高这个数字。
-    assert(testCount >= 162, 'expected at least 162 passing tests, got ' + testCount + ': ' + cleanOutput.slice(-300))
+    // 之后又加了三份新文件的用例：iframe 嵌入策略 +28
+    // （src/lib/__tests__/embed-policy.test.ts）、图床档位/桶内路径/公开 URL +11
+    // （src/lib/temp-image/__tests__/upload.test.ts）、ws 帧解析 +8
+    // （src/lib/routing/__tests__/compact.test.ts），并补了 balance-derive +3、
+    // geometry +2、search +1、host-links +3。
+    // 现在是 217 / 17 个文件。以后加测试必须同步抬高这个数字。
+    assert(testCount >= 217, 'expected at least 217 passing tests, got ' + testCount + ': ' + cleanOutput.slice(-300))
     const testSource = fileText(path.join(ROOT, 'src', 'lib', 'balance', '__tests__', 'derive.test.ts'))
     assert(testSource.indexOf('maskAccountIdentifier') !== -1, 'masking helper is not unit-tested')
     assert(testSource.toLowerCase().indexOf('account identifier masking') !== -1, 'masking test suite is missing')
@@ -696,7 +749,7 @@ async function runChecks() {
     assert(themeTestSource.indexOf('data-host-theme') !== -1, 'host theme bridge test is missing')
     assert(themeTestSource.indexOf('never hides the body') !== -1, 'first-paint (no visibility mask) test is missing')
     assert(themeTestSource.indexOf('prefersDark') !== -1, 'system preference fallback test is missing')
-    return testCount + '/' + testCount + ' Vitest tests pass (14 files); full-redaction + masking + relay Bearer formatting + host theme bridge + routing geometry/timeline/motion/ghost retirement + dependency-free search parser + awaited balance-cache + refresh-mode + quota-window normalisation suite present'
+    return testCount + '/' + testCount + ' Vitest tests pass (17 files); full-redaction + masking + relay Bearer formatting + host theme bridge + routing geometry/timeline/motion/ghost retirement + dependency-free search parser + awaited balance-cache + refresh-mode + quota-window normalisation suite present'
   })
 
   const home = await fetchPage('/')
@@ -1286,7 +1339,7 @@ async function runChecks() {
     return 'form action="/" method="get" data-server-search + hidden status/sort/view only + submit; GET ?q=open and ?status=error render the narrowed list server-side through the same local filter; ?q=open&sort=usage&view=list preserves sort/view; no 统计区间/累计用量/天用量 and no daily-bars component' + canonical
   })
 
-  await check('C26', 'search and filters are local state (no navigation); page data refreshes via router.refresh(); client may only call /feed/routing/stream SSE (data) and /feed/refresh (cache invalidation)', async () => {
+  await check('C26', 'search and filters are local state (no navigation); page data refreshes via router.refresh(); client may only open the /feed/routing/stream ws (data) and POST /feed/refresh (cache invalidation)', async () => {
     const toolbar = sectionOf(routePageSource(), 'export function DashboardToolbar', 'export function SummaryStats')
     const page = sectionOf(routePageSource(), 'export function DashboardPage', 'const RISE_START_MS')
     const toolbarReset = (toolbar.match(/resetScroll:\s*false/g) || []).length
@@ -1365,10 +1418,19 @@ async function runChecks() {
     }
     assert(fetchHits.length === 0, 'client data fetching remains outside the routing stream and the refresh endpoint: ' + fetchHits.join(', '))
     const stream = fileText(streamFile)
-    assert(stream.indexOf('new EventSource(') !== -1, 'routing stream does not open an EventSource')
-    assert(stream.indexOf('/feed/routing/stream') !== -1, 'routing stream does not subscribe to /feed/routing/stream')
+    // 数据通路是一条同源 ws（partysocket 负责重连）：路径不变，但传输层已经不是
+    // EventSource，客户端也不再自己拼 URL 去 fetch 增量。
+    assert(stream.indexOf('new PartySocket(') !== -1, 'routing stream does not open a PartySocket')
+    assert(
+      stream.indexOf("basePath: 'feed/routing/stream'") !== -1,
+      'routing stream does not target the /feed/routing/stream ws path',
+    )
+    assert(stream.indexOf('EventSource') === -1, 'routing stream still uses EventSource instead of a ws')
     assert(stream.indexOf('visibilitychange') !== -1, 'routing stream does not pause on visibilitychange')
-    assert(stream.indexOf('fetch(') === -1 && stream.indexOf('/feed/routing?after=') === -1, 'routing stream still polls /feed/routing?after= instead of SSE')
+    assert(
+      stream.indexOf('fetch(') === -1 && stream.indexOf('/feed/routing?after=') === -1,
+      'routing stream still polls /feed/routing?after= instead of pushing over the ws',
+    )
     const refreshRequest = fileText(refreshRequestFile)
     assert(refreshRequest.indexOf("'/feed/refresh'") !== -1, 'refresh request helper does not POST /feed/refresh')
     // 同一个接口的两个模式：自动刷新带 reload=0（只失效 ISR），手动刷新强制重读上游。
@@ -1386,11 +1448,13 @@ async function runChecks() {
       clientFetchHits: fetchHits,
       allowedClientFetch: path.relative(ROOT, streamFile),
       allowedClientMutation: path.relative(ROOT, refreshRequestFile),
+      streamTransport: 'websocket',
+      streamPath: 'feed/routing/stream',
       refreshHook: path.relative(ROOT, refreshHookFile),
       refreshUsesRouter: true,
       refreshDirectFetch: false,
     }
-    return 'no navigate/resetScroll: search text and filters are local state over the loaded payload; ' + navigateCalls + ' toolbar navigate() call; periodic + manual page refresh use router.refresh(); client network is only the SSE stream /feed/routing/stream (data) and POST /feed/refresh (cache invalidation, no data)'
+    return 'no navigate/resetScroll: search text and filters are local state over the loaded payload; ' + navigateCalls + ' toolbar navigate() call; periodic + manual page refresh use router.refresh(); client network is only the ws stream /feed/routing/stream (data) and POST /feed/refresh (cache invalidation, no data)'
   })
 
   // --- task-8 relay Bearer auth checks ------------------------------------
@@ -1924,7 +1988,13 @@ async function runChecks() {
     assert(layoutFile.indexOf('<Scripts') !== -1, 'root shell does not render <Scripts />')
     const routingApi = fileText(path.join(ROOT, 'src', 'api', 'routing.ts'))
     assert(routingApi.indexOf("'/feed/routing/stream'") !== -1, 'src/api/routing.ts does not register /feed/routing/stream')
-    assert(routingApi.indexOf('text/event-stream') !== -1, 'src/api/routing.ts does not serve an SSE feed')
+    // 传输层是 Elysia 的 ws 路由（先 use(websocket()) 再 .ws(path, ...)）：服务端只剩
+    // 一条服务端 → 客户端的推送，SSE 的响应头随旧实现一起删掉了。
+    assert(
+      routingApi.indexOf('websocket') !== -1 && routingApi.indexOf('.ws(') !== -1,
+      'src/api/routing.ts does not serve a ws feed',
+    )
+    assert(routingApi.indexOf('text/event-stream') === -1, 'src/api/routing.ts still carries SSE response headers')
     evidence.frameworkContract = {
       versions: { furin: pkg.dependencies['@teyik0/furin'], elysia: pkg.dependencies.elysia },
       pagesDir: './src/pages',
@@ -1935,9 +2005,9 @@ async function runChecks() {
       pageMode: 'isr',
       revalidate: 60,
       pageData: '__FURIN_DATA__',
-      api: 'GET /feed/routing/stream (SSE)',
+      api: 'GET /feed/routing/stream (ws upgrade)',
     }
-    return '@teyik0/furin ' + pkg.dependencies['@teyik0/furin'] + ' + elysia ' + pkg.dependencies.elysia + '; no TanStack Query/Router/Start/Redact; furin({ pagesDir: "./src/pages", style: "nextjs" }) + default app; layout.tsx/page.tsx ISR 60 page with loader/head; root shell HeadContent+Scripts; GET /feed/routing/stream (SSE)'
+    return '@teyik0/furin ' + pkg.dependencies['@teyik0/furin'] + ' + elysia ' + pkg.dependencies.elysia + '; no TanStack Query/Router/Start/Redact; furin({ pagesDir: "./src/pages", style: "nextjs" }) + default app; layout.tsx/page.tsx ISR 60 page with loader/head; root shell HeadContent+Scripts; GET /feed/routing/stream ws route (websocket() + .ws())'
   })
 
   await check('C35', 'ISR page payload carries the validated search and keeps its SSR marker', async () => {
@@ -2009,7 +2079,7 @@ async function runChecks() {
     return 'typing filters the loaded list locally (no navigate/timer/debounce/request); /?q=WorkBuddy still renders the initial narrowed list from the URL (3 / 4) with q=WorkBuddy in __FURIN_DATA__; default search empty'
   })
 
-  await check('C38', 'sandboxed-iframe CORS: preflight, document, /_client assets and /feed/routing/stream', async () => {
+  await check('C38', 'sandboxed-iframe CORS: preflight, document, /_client assets and the /feed/routing/stream ws', async () => {
     const preflight = await fetch(BASE + '/', {
       method: 'OPTIONS',
       headers: {
@@ -2055,44 +2125,51 @@ async function runChecks() {
     assert(webFonts.length === 0, 'bundled web font assets should be gone: ' + webFonts.join(', '))
 
     // 旧的 /_serverFn + x-tsr-serverfn/CSRF 协议随 TanStack 一起删掉了。iframe 里唯一
-    // 还会主动发的请求是轨迹 SSE 流，它必须同样对 opaque origin 可用且不可缓存。
-    // SSE 是长连接：读 1.5 秒后 abort，只验响应头与首帧形状，不等它自然结束。
-    const sseController = new AbortController()
-    const sseAbort = setTimeout(() => sseController.abort(), 1500)
-    let feed = null
-    let feedText = ''
-    try {
-      feed = await fetch(BASE + '/feed/routing/stream', {
-        headers: { origin: 'null', accept: 'text/event-stream' },
-        signal: sseController.signal,
-      })
-      const reader = feed.body?.getReader()
-      if (reader) {
-        const { value } = await reader.read()
-        feedText = value ? new TextDecoder().decode(value) : ''
-        await reader.cancel().catch(() => {})
-      }
-    } catch {
-      // abort 触发的读取消属预期：下面的头断言照常进行。
-    } finally {
-      clearTimeout(sseAbort)
-    }
-    assert(feed && feed.status === 200, 'opaque-origin /feed/routing/stream failed: ' + (feed ? feed.status : 'no response'))
-    const feedHeaders = headersToObject(feed.headers)
-    assert(feedHeaders['access-control-allow-origin'] === '*', '/feed/routing/stream lacks Access-Control-Allow-Origin')
-    assert(/no-cache/.test(feedHeaders['cache-control'] || ''), '/feed/routing/stream is cacheable: ' + feedHeaders['cache-control'])
-    assert(/text\/event-stream/.test(feedHeaders['content-type'] || ''), '/feed/routing/stream is not text/event-stream: ' + feedHeaders['content-type'])
-    assert((feedHeaders['x-accel-buffering'] || '').toLowerCase() === 'no', '/feed/routing/stream lacks X-Accel-Buffering: no')
+    // 还会主动发的请求是轨迹 ws 连接。ws 握手不走 CORS（101 响应上的 ACAO 浏览器不
+    // 参与判定），opaque origin 也能连，所以这里验的是两件真正会坏的事：
+    // 1. 这个路径不再是 HTTP/SSE 端点（普通 GET 走 404 页面，不是 200 事件流）；
+    // 2. 真的握手成功（open）并在超时内收到一帧合法 batch（纯 JSON，没有 `data:` 包装）。
+    const plainFeed = await fetch(BASE + '/feed/routing/stream', {
+      headers: { origin: 'null', accept: 'text/event-stream' },
+      signal: AbortSignal.timeout(10000),
+    })
+    await plainFeed.text()
+    const plainFeedHeaders = headersToObject(plainFeed.headers)
+    // Elysia 的 ws 路由只在 GET + `Upgrade: websocket` 时命中：不带升级头的普通 GET
+    // 落到页面 404（不是 200，更不是事件流）。这条正是“不再是 SSE”的反向证据。
+    assert(
+      plainFeed.status === 404,
+      '/feed/routing/stream plain GET should be the page 404 (a ws route only matches an upgrade stack): ' + plainFeed.status,
+    )
+    assert(
+      !/text\/event-stream/.test(plainFeedHeaders['content-type'] || ''),
+      '/feed/routing/stream still answers with text/event-stream: ' + plainFeedHeaders['content-type'],
+    )
+
+    const wsProbe = await probeRoutingWebSocket(8000)
+    assert(wsProbe.opened, 'ws handshake to /feed/routing/stream failed: ' + (wsProbe.error || 'no open event'))
+    assert(
+      wsProbe.frames.length >= 1,
+      'ws /feed/routing/stream sent no routing batch frame: ' + (wsProbe.error || 'zero frames'),
+    )
+    const feedText = wsProbe.frames[0]
     let feedJson = null
-    const dataLine = feedText.split('\n').find((line) => line.startsWith('data:'))
     try {
-      feedJson = dataLine ? JSON.parse(dataLine.slice(5).trim()) : null
+      feedJson = JSON.parse(feedText)
     } catch {
       feedJson = null
     }
+    assert(feedJson !== null && typeof feedJson === 'object', 'ws frame is not JSON: ' + feedText.slice(0, 120))
+    for (const key of ['rows', 'feed', 'source']) {
+      assert(
+        Object.prototype.hasOwnProperty.call(feedJson, key),
+        'ws frame is missing the "' + key + '" key: ' + feedText.slice(0, 120),
+      )
+    }
+    assert(Array.isArray(feedJson.rows), 'ws frame "rows" is not an array: ' + feedText.slice(0, 120))
     assert(
-      feedJson && feedJson.source && typeof feedJson.source.state === 'string',
-      '/feed/routing/stream did not send a routing batch frame: ' + feedText.slice(0, 120),
+      feedJson.source && typeof feedJson.source.state === 'string',
+      'ws frame has no source.state string: ' + feedText.slice(0, 120),
     )
 
     evidence.hostCors = {
@@ -2112,17 +2189,21 @@ async function runChecks() {
         status: asset.status,
         allowOrigin: assetHeaders['access-control-allow-origin'],
       },
-      routingFeed: {
-        status: feed.status,
-        allowOrigin: feedHeaders['access-control-allow-origin'],
-        cacheControl: feedHeaders['cache-control'],
-        contentType: feedHeaders['content-type'],
-        accelBuffering: feedHeaders['x-accel-buffering'],
-        sourceState: feedJson ? feedJson.source.state : null,
+      routingStream: {
+        path: '/feed/routing/stream',
+        transport: 'websocket',
+        plainGetStatus: plainFeed.status,
+        plainGetContentType: plainFeedHeaders['content-type'],
+        handshakeOpened: wsProbe.opened,
+        handshakeMs: wsProbe.ms,
+        frames: wsProbe.frames.length,
+        frameBytes: feedText.length,
+        batchKeys: Object.keys(feedJson).sort(),
+        sourceState: feedJson.source.state,
       },
       webFontAssets: webFonts.length,
     }
-    return 'OPTIONS 204 + ACAO/allow-headers/methods; document ACAO:* exposing x-furin-build-id; /_client/' + assetName + ' 200 with ACAO; /feed/routing/stream 200 + ACAO + no-cache text/event-stream (first batch frame read, then aborted); no web font assets'
+    return 'OPTIONS 204 + ACAO/allow-headers/methods; document ACAO:* exposing x-furin-build-id; /_client/' + assetName + ' 200 with ACAO; /feed/routing/stream is no longer an HTTP/SSE endpoint (plain GET ' + plainFeed.status + ') and a real ws handshake opened in ' + wsProbe.ms + ' ms with a ' + feedText.length + '-byte JSON batch (rows/feed/source, source.state=' + feedJson.source.state + '); no web font assets'
   })
 
   await check('C39', 'each account shows its readAt as the data update time', async () => {
