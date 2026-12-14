@@ -8,9 +8,9 @@
     "bun": ">=1.4.0"
   },
   "scripts": {
-    "dev": "bun --hot src/server.ts",
-    "build": "furin build --target bun && tsc --noEmit",
-    "build:binary": "furin build --target bun --compile embed",
+    "dev": "bun scripts/build-worker.mjs && bun --hot src/server.ts",
+    "build": "bun scripts/build-worker.mjs && furin build --target bun && tsc --noEmit",
+    "build:binary": "bun scripts/build-worker.mjs && furin build --target bun --compile embed",
     "start": "bun .furin/build/bun/server.js",
     "typecheck": "tsc --noEmit",
     "typegen": "furin typegen",

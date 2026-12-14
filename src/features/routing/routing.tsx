@@ -101,6 +101,15 @@ type StageEdge = Edge<WireEdgeData, 'route-wire'>
 /** 上游只保留最近一段轨迹；客户端也按这个上限丢最旧的，避免无限增长。 */
 const MAX_ROUTES = 60
 
+/**
+ * worker 装上之后多久一条消息都没来就当它装死、降级到主线程直连。
+ *
+ * worker 侧每 5s 会给**所有**端口发一条心跳（含隐藏端口），所以一条正常通路最多 5s 内
+ * 必定有消息进来；超过这个窗口还是一片静默，只可能是脚本起来了却卡住 / 端口压根没接到
+ * worker 上，此时 `error` 事件也不会来（见 `attachWorker`）。
+ */
+const WORKER_WATCHDOG_MS = 5_000
+
 /** 还没拿到第一份数据时的占位来源：页面此时只画骨架，不会读它。 */
 const PENDING_SOURCE: RoutingSourceInfo = {
   state: 'unconfigured',
@@ -108,6 +117,19 @@ const PENDING_SOURCE: RoutingSourceInfo = {
   warning: null,
   revealed: false,
 }
+
+/**
+ * 跨标签页复用的 SharedWorker 脚本：路径必须与 scripts/build-worker.mjs 的产物对齐。
+ *
+ * 为什么是写死的字符串，而不是 `new SharedWorker(new URL('./routing.worker.ts', import.meta.url))`：
+ * 本仓库的客户端是 `Bun.build` 打的（不是 vite），那种写法里的 URL 会被原样保留、
+ * worker 产物根本不产出，dev 下直接 404。所以 worker 由脚本预构建成固定路径的静态文件
+ * （`/public/*` 在 dev / build / `--compile embed` 三种形态下挂在同一条静态前缀上）。
+ *
+ * 名字必须是固定的（下面 `new SharedWorker` 里写死的 `routing-stream`）：同源 + 同名 +
+ * 同 URL 的 SharedWorker 全浏览器只有一个实例，那个实例才是“一份 ws 服务所有标签页”的由来。
+ */
+const WORKER_URL = '/public/routing-worker.js'
 
 function parseTime(iso: string | undefined): number {
   const value = iso ? Date.parse(iso) : Number.NaN
@@ -126,9 +148,21 @@ function parseTime(iso: string | undefined): number {
  * Origin: null），ws 没有 CORS 那一层；面板走 https 时连接也必须是 wss（明文 ws 会被
  * 浏览器按混合内容拦掉）。连接用 partysocket，自带指数退避重连。
  *
- * 页面切到后台时 close() 断开连接省流量——partysocket 的 close() 会同时把自动重连
- * 关掉，所以后台不会自己又连回去；切回前台**新建**一个实例重新建连（已 close 的实例
- * 不会自己醒），从服务端停住的 `seq` 继续读增量，不漏新请求。
+ * 谁去开这条连接：优先 SharedWorker（`routing.worker.ts`，预构建成
+ * `/public/routing-worker.js`）。同源同名同 URL 的 SharedWorker 全浏览器只有一个实例，
+ * 于是“一份 ws 服务所有标签页”——面板常被同时开在好几个标签里，一页一条连接就是白开。
+ * 页面只通过 MessagePort 收帧、上报可见性，帧的解析与合并仍在页面侧（worker 只搬运）。
+ *
+ * 为什么还必须留着主线程直连（下面 `connectDirect`）：面板会被不带 allow-same-origin 的
+ * sandbox iframe 嵌（opaque origin），那里 SharedWorker 可能构造就抛错、也可能每个标签页
+ * 各拿到一个互不相干的 worker；把 worker 当唯一通路的话，那种嵌入下页面永远没有数据。
+ * 所以构造抛错、或 worker 脚本 404 / 被 CSP 挡（worker 对象上的 `error` 事件）就永久
+ * 降级到主线程直连，不反复重试。
+ *
+ * 切后台省流量：worker 通路把可见性交给 worker 判定——只要还有一个可见端口就保持连接，
+ * 全部隐藏（或全关掉）才 close()；主线程通路仍旧自己按 `document.hidden` 断开/重连。
+ * 两条通路都靠 partysocket 的 close() 一起关掉自动重连，切回前台**新建**实例重连
+ * （已 close 的实例不会自己醒），从服务端停住的 `seq` 继续读增量，不漏新请求。
  */
 export function useRoutingStream(seed: RoutingFeed | undefined): {
   /** 最近一份完整数据；种子缺失时在第一帧 ws 帧返回前是 undefined。 */
@@ -163,7 +197,25 @@ export function useRoutingStream(seed: RoutingFeed | undefined): {
   }, [seed])
 
   useEffect(() => {
+    /** 降级通路（主线程直连）的那条 ws。 */
     let socket: PartySocket | null = null
+    /** worker 通路：SharedWorker 实例与其端口；降级后一直是 null。 */
+    let worker: SharedWorker | null = null
+    let port: MessagePort | null = null
+    /** 走哪条通路。worker 一旦不可用就永久降级：不反复重试，免得每次重连都撞同一个错。 */
+    let mode: 'worker' | 'direct' = 'worker'
+    /** effect 已清理：迟到的 worker 事件不许再建连接（否则会漏一条关不掉的 ws）。 */
+    let stopped = false
+    /** worker 上次报过的 connected（只认 true 那一次，见 onWorkerStatus）。 */
+    let workerSaidConnected = false
+    /** 「worker 装死」兜底的定时器句柄；`null` 表示没在等。 */
+    let watchdog: ReturnType<typeof setTimeout> | null = null
+
+    const clearWatchdog = () => {
+      if (watchdog === null) return
+      clearTimeout(watchdog)
+      watchdog = null
+    }
 
     const merge = (incoming: RoutingFeed) => {
       const snapshot = incoming.snapshot
@@ -199,11 +251,16 @@ export function useRoutingStream(seed: RoutingFeed | undefined): {
       setLive(batch.source.state === 'connected')
     }
 
-    /** 一帧就是一个完整 JSON 对象（服务端攒批后的 `RoutingStageBatch`）。 */
-    const onMessage = (event: MessageEvent) => {
+    /**
+     * 一帧就是一条原始 JSON 文本（服务端攒批后的 `RoutingStageBatch`）。
+     *
+     * 两条通路共用它：ws 的 `event.data` 与 worker 转发的 `data` 是同一份字符串，
+     * 所以解析只在这里做一次（worker 不解析，省那条线程的 CPU）。
+     */
+    const onFrame = (raw: unknown) => {
       let parsed: unknown
       try {
-        parsed = JSON.parse(String(event.data)) as unknown
+        parsed = JSON.parse(String(raw)) as unknown
       } catch {
         // 一帧坏数据不拖垮连接：丢这一帧，下一帧接着来。
         return
@@ -220,7 +277,33 @@ export function useRoutingStream(seed: RoutingFeed | undefined): {
      */
     const onDown = () => setLive(false)
 
-    const connect = () => {
+    /**
+     * worker 报来的 `connected`：只允许**往下压**，不许往上抬。
+     *
+     * 为什么不直接 `setLive(message.connected)`：worker 的 `open` 事件比上游第一帧先到，
+     * 直接置真会让徽标先亮起来，而紧接着那一帧的 `source.state` 可能还是 unconfigured /
+     * error（要等下一拍才纠正），于是先亮后灭；反过来，冷启动时 `init` 会如实回报
+     * `connected: false`，又要把种子给的 `live: true` 压成 false，白闪一帧“等待上游”。
+     *
+     * 所以：`true` 一律认（徽标该亮）；`false` 只在它曾报过 `true` 之后才认（那是真的掉了），
+     * 首次的 `false` 直接忽略——那时该由帧里的 `source.state` 说了算。
+     */
+    const onWorkerStatus = (next: boolean) => {
+      if (next) {
+        workerSaidConnected = true
+        setLive(true)
+        return
+      }
+      if (workerSaidConnected) setLive(false)
+    }
+
+    /**
+     * 降级通路：主线程直连（partysocket，自带指数退避重连）。
+     *
+     * 参数与 worker 侧完全一致：同一个 host、同一条 `feed/routing/stream`、纯下行
+     * （`maxEnqueuedMessages: 0`，绝不 send）、按页面协议定 ws / wss。
+     */
+    const connectDirect = () => {
       if (socket || document.hidden) return
       socket = new PartySocket({
         // host 只认“主机[:端口]”：partysocket 自己会剥掉协议前缀与结尾的 `/`。
@@ -236,29 +319,186 @@ export function useRoutingStream(seed: RoutingFeed | undefined): {
         minReconnectionDelay: 1_000,
         maxReconnectionDelay: 10_000,
       })
-      socket.addEventListener('message', onMessage)
+      socket.addEventListener('message', (event: MessageEvent) => onFrame(event.data))
       socket.addEventListener('error', onDown)
       socket.addEventListener('close', onDown)
     }
 
-    const disconnect = () => {
+    const disconnectDirect = () => {
       // close() 同时把 _shouldReconnect 关掉：不手动重连，后台就真的静默。
       socket?.close()
       socket = null
     }
 
-    // 切后台断开、切回前台重连：后台攒下来的增量不补推，服务端 afterSeq 停在断开那拍，
-    // 重连后从当前 seq 继续读（服务端每拍都读上游增量，不会漏新请求）。
-    const onVisibilityChange = () => {
-      if (document.hidden) disconnect()
-      else connect()
+    /**
+     * 把 worker 端口摘掉（此后不再用它）。
+     *
+     * MessagePort 没有 close 事件，worker 那边只能靠 `bye` 消息知道页面走了；这里只管
+     * 本侧收尾，`bye` 由调用方按场景发（脚本压根没起来时就没什么可道别的）。
+     */
+    const detachWorker = () => {
+      const current = port
+      port = null
+      worker = null
+      if (!current) return
+      current.onmessage = null
+      current.close()
     }
 
-    connect()
+    /**
+     * 离开页面：告诉 worker 这个端口没了。页面被直接关掉时 effect 的 cleanup 不会跑，
+     * `pagehide` 才是可靠的那一下。
+     *
+     * 为什么必须靠消息：端口关掉后 worker 那边只是“不再有消息进来”，不清出池的话
+     * 可见端口数永远 > 0，那条跨标签页的 ws 就再也关不掉了。
+     */
+    const sayBye = () => {
+      // 说再见就意味着这条端口不再由我们看着：兜底定时器必须一起停，否则页面被冻进往返
+      // 缓存、复活后第一拍之前它就先把正常通路误判成“装死”并降级掉。
+      clearWatchdog()
+      const current = port
+      if (!current) return
+      try {
+        current.postMessage({ type: 'bye' })
+      } catch {
+        // 端口已经废了：worker 侧真正的兜底是心跳（往死端口 postMessage 不抛错，见 worker）。
+      }
+      detachWorker()
+    }
+
+    /**
+     * 优先通路：SharedWorker。
+     *
+     * 返回 false 表示这条路走不通（浏览器没有 SharedWorker，或构造直接抛错：被不带
+     * allow-same-origin 的 sandbox iframe 嵌时文档是 opaque origin，构造会抛）。
+     */
+    const attachWorker = (): boolean => {
+      if (worker !== null) return true
+      if (typeof SharedWorker === 'undefined') return false
+      let next: SharedWorker
+      try {
+        next = new SharedWorker(WORKER_URL, { name: 'routing-stream' })
+      } catch {
+        return false
+      }
+      worker = next
+      port = next.port
+      // 脚本 404 / 被 CSP 挡：worker 根本不会 onconnect，只有这条 error 事件，拿到就降级。
+      next.addEventListener('error', () => degradeToDirect())
+      next.port.onmessage = (event: MessageEvent) => {
+        // 收到**任意**一条消息（frame / status / ping）就说明 worker 是活的：装死兜底收工。
+        clearWatchdog()
+        const message = event.data as { type?: unknown; data?: unknown; connected?: unknown } | null
+        if (!message || typeof message !== 'object') return
+        // 帧原样转发过来：解析与合并仍旧走 onFrame（与主线程直连共用同一套逻辑）。
+        if (message.type === 'frame') onFrame(message.data)
+        // worker 的连接状态和帧里的 `source.state` 一起决定 live（只能往下压，见 onWorkerStatus）。
+        else if (message.type === 'status') onWorkerStatus(message.connected === true)
+        // 心跳：worker 每隔几秒问一次“你还在吗”。必须应答——页面崩溃 / 被系统回收时不会
+        // 发 `pagehide`，worker 侧往死端口 postMessage 又不抛错，这条一问一答是它能察觉
+        // “这个页面没了”的唯一信号（不回 pong 的端口会被清出池）。
+        else if (message.type === 'ping') {
+          try {
+            next.port.postMessage({ type: 'pong' })
+          } catch {
+            // 回不了就不回：worker 那边照样会按超时把这个端口摘掉。
+          }
+        }
+      }
+      next.port.start()
+      try {
+        // 先报可见性再 init：后台打开的标签页不该把那条跨标签页的 ws 拉起来；
+        // init 会让 worker 立刻补推最近一帧，新标签页不必空等下一拍。
+        // worker 侧也按这个顺序设计：`onconnect` 里不判定连接，判定只看这两条消息。
+        next.port.postMessage({ type: 'visibility', hidden: document.hidden })
+        next.port.postMessage({ type: 'init' })
+      } catch {
+        // 端口建了却写不进去（worker 已经挂了）：直接降级，别留一个永远收不到帧的页面。
+        detachWorker()
+        return false
+      }
+      // 「worker 装死」的兜底：构造没抛错、`error` 事件也没来，但脚本可能压根卡住了、
+      // 或者这个端口根本没被接到 worker 上——那样页面会一直停在“等帧、帧永远不来”，
+      // 比降级更糟（连主线程直连都没有）。所以起一个定时器，在第一条消息到来之前倒计时。
+      clearWatchdog()
+      watchdog = setTimeout(() => {
+        watchdog = null
+        degradeToDirect()
+      }, WORKER_WATCHDOG_MS)
+      return true
+    }
+
+    /**
+     * 降级到主线程直连：worker 第一次不可用时跑一次，之后不再尝试。
+     *
+     * 为什么非留这条路：面板会被 new-api 用不带 allow-same-origin 的 sandbox iframe 嵌
+     * （opaque origin），那里 SharedWorker 可能构造抛错、也可能每个标签页各拿一个互不
+     * 相干的 worker；把 worker 当唯一通路的话，那种嵌入下页面就永远没有数据。
+     */
+    const degradeToDirect = () => {
+      if (stopped || mode === 'direct') return
+      mode = 'direct'
+      // 兜底定时器随通路一起作废：降级之后等的不再是 worker 的消息。
+      clearWatchdog()
+      // 先道别再摘端口：worker 可能只是“建起来了但用不了”，让它把这条端口清出池，
+      // 否则它会一直以为还有个页面在看，那条 ws 就再也关不掉（脚本压根没起来时无害）。
+      sayBye()
+      // 连不连仍按当前可见性决定：后台标签页不该因为降级就开始连。
+      connectDirect()
+    }
+
+    // 可见性：worker 通路只负责如实上报（连/断由 worker 按“还有没有可见端口”判定）；
+    // 主线程通路自己断开/重连——后台攒下来的增量不补推，服务端 afterSeq 停在断开那拍，
+    // 重连后从当前 seq 继续读（服务端每拍都读上游增量，不会漏新请求）。
+    const onVisibilityChange = () => {
+      if (mode === 'worker') {
+        if (port === null) {
+          // 端口在 pagehide 时已经关掉了（从往返缓存里复活的页面）：重新挂一个。
+          if (!attachWorker()) degradeToDirect()
+          return
+        }
+        try {
+          port.postMessage({ type: 'visibility', hidden: document.hidden })
+        } catch {
+          degradeToDirect()
+        }
+        return
+      }
+      if (document.hidden) disconnectDirect()
+      else connectDirect()
+    }
+
+    /**
+     * 离开页面：`pagehide` 之后 effect 的 cleanup 不会跑（页面被直接关掉 / 冻进往返缓存），
+     * 这一下才是可靠的道别时机。
+     */
+    const onPageHide = () => {
+      // worker 通路：端口跟着页面一起没了，得主动说再见（见 sayBye）。
+      sayBye()
+      // 直连通路：`pagehide` 之后页面可能被冻进往返缓存，留着这条 ws 就是白占一条连接。
+      if (mode === 'direct') disconnectDirect()
+    }
+
+    // 优先 worker；拿不到就当场降级（构造抛错 / 没有 SharedWorker 都走这里）。
+    if (!attachWorker()) {
+      mode = 'direct'
+      connectDirect()
+    }
     document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('pagehide', onPageHide)
+    // 从往返缓存（bfcache）复活时补挂回来：`pagehide` 里已经把端口关掉了，恢复只能重新挂。
+    // 为什么不能只靠 `visibilitychange`：某些嵌入场景 / 移动端不会为“整页从缓存复活”补发
+    // 可见性事件，那时页面就永久停在“没有帧、也没降级”的死状态。`pageshow` 一定会来
+    // （首次加载也会来一次，此时端口还在，onVisibilityChange 只是空跑一遍上报）。
+    window.addEventListener('pageshow', onVisibilityChange)
     return () => {
+      stopped = true
       document.removeEventListener('visibilitychange', onVisibilityChange)
-      disconnect()
+      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('pageshow', onVisibilityChange)
+      // 组件卸载（换页 / HMR）：同样要让 worker 把端口摘掉，否则那条连接一直挂着。
+      sayBye()
+      disconnectDirect()
     }
   }, [])
 

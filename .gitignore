@@ -14,5 +14,8 @@ dist
 # 临时图床的 SQLite 运行状态（TEMP_IMAGE_DB_PATH 默认落在 ./data）
 data
 .assets.generated.ts
+# 轨迹流的 SharedWorker 产物：由 scripts/build-worker.mjs 预构建成固定路径
+# （public/routing-worker.js 不能带 hash，页面里的 URL 是写死的），属于生成物
+public/routing-worker.js
 .codegraph
 .alma-snapshots

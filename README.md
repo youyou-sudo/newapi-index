@@ -7,7 +7,7 @@
 - **文件式路由（`src/pages`，`style: "nextjs"`）**：`layout.tsx` 是文档外壳（`defineRootRoute()` + `mode: "ssg"`），`page.tsx` 是唯一业务路由（`defineRoute("/")` + `mode: "isr", revalidate: 60`），未匹配 URL 与异常分别落到 `not-found.tsx` / `error.tsx`——这两个是 nextjs 风格的目录级边界文件，默认导出组件而不是 `defineRoute()` 路由。
 - **URL 搜索参数归一化**：零依赖手写解析器 `src/lib/balance/search.ts` 决定 `q/status/sort/view` 的默认值与非法值回落；路由层的 Elysia schema 只做“这是不是字符串”的把关，长度、枚举与回落规则只有这一套，服务端、浏览器与测试共用。
 - **路由 loader 取数**：`src/pages/page.tsx` 的 `.loader()` 直接调用 server-only 数据层（`src/server/balance.server.ts`：TTL 缓存 + single-flight + fixture 降级；缓存过期时在 loader 里 **await** 一次上游刷新），**没有 server function、没有 `/api`**。
-- **路由轨迹增量**：loader 只等 800 ms 的路由种子（超时先渲染骨架），浏览器挂载后打开一条同源 ws 长连接 `ws(s)://<同源>/feed/routing/stream`（服务端每 300 ms 攒批推一帧纯 JSON，客户端用 partysocket 自动重连）；上游登录 cookie 与打码都留在服务端。
+- **路由轨迹增量**：loader 只等 800 ms 的路由种子（超时先渲染骨架），浏览器挂载后订阅一条同源 ws 长连接 `ws(s)://<同源>/feed/routing/stream`（服务端每 300 ms 攒批推一帧纯 JSON）；这条连接**由 SharedWorker 独占**（`src/features/routing/routing.worker.ts` → 预构建成 `/public/routing-worker.js`，固定名字 `routing-stream`，多个标签页/iframe 复用同一个实例），页面通过 `MessagePort` 收帧、并靠 worker 里 partysocket 自动重连；sandbox iframe（不透明源）拿不到 SharedWorker 时，`routing.tsx` 用主线程直连同一条 ws 降级。上游登录 cookie 与打码都留在服务端。
 - **长开页面原地刷新（60 秒一次）**：`src/pages/page.tsx` 的 `useDashboardRefresh` 每 60 秒刷新一轮（页面隐藏时暂停、失败指数退避、上限 120 秒），一轮 = 先 `POST /feed/refresh?reload=0` 让服务端 ISR 条目失效（**不**强制重读上游，余额仍受 30 秒 TTL 保护）+ 再 `router.refresh()` 重跑当前路由 loader 并原地更新组件树（不新增历史、不重置滚动、不丢搜索框输入）。**只调 `router.refresh()` 是不够的**：ISR 条目在 60 秒内是共享缓存，刷出来的还是页面加载时那份快照，浏览器还会按 `stale-while-revalidate` 直接复用上一轮 body——两者叠起来就是“页面每分钟都发请求、显示的数据却一直是一两分钟前”的那个 bug。现在 SPA 数据响应在 `src/server.ts` 里被 `app.wrap()` 改成 `no-store`（文档的 ISR 缓存头不受影响），每一轮拿到的都是这一次渲染的结果。
 - **手动刷新按钮（也算一次更新）**：工具栏右侧的「刷新」按钮先 `POST /feed/refresh`——服务端强制重读一次上游余额（跳过 TTL）并 `revalidatePath('/', 'page')` 清掉首页 ISR 条目——再 `router.refresh()` 原地重跑 loader；完成时把自动更新的 60 秒节奏从头算起，所以不会出现“刚点完几秒又自动刷一次”。`/feed/refresh` 是除 `/feed/routing` 外唯一允许的客户端请求，且它不返回账户数据。
 - **完整文档渲染**：`layout.tsx` 的 `.layout()` 输出完整 `<html>`（head 元信息、宿主主题桥接脚本、body、`<Scripts />`）；页面 `.head()` 只改 `<head>`，不再自己写文档骨架。
@@ -33,7 +33,7 @@
 | 框架 | **@teyik0/furin 0.9.0-alpha.2**：`src/pages` + `nextjs` 风格的 `layout.tsx` / `page.tsx` 文件路由、SSG/ISR/SSR 渲染模式、Bun 构建与单文件编译 |
 | HTTP 服务 | **Elysia 2.0.0-beta.32**：`src/server.ts` 挂 CORS、`/feed/routing` + `/feed/refresh` API、furin 页面与 `--healthcheck` |
 | UI | **React 19.3.1**（真实运行时，无替换）+ Tailwind CSS v4 + Lucide icons |
-| 数据 | 路由 loader + server-only 模块（TTL / single-flight / fixture，过期时等待上游刷新）；浏览器以同源 ws（`Upgrade: websocket`）订阅 `/feed/routing/stream`，每 60 秒 `POST /feed/refresh?reload=0` + `router.refresh()`，点「刷新」时 `POST /feed/refresh` + `router.refresh()`（并重置 60 秒节奏） |
+| 数据 | 路由 loader + server-only 模块（TTL / single-flight / fixture，过期时等待上游刷新）；浏览器以同源 ws（`Upgrade: websocket`）订阅 `/feed/routing/stream`——这条连接由 SharedWorker 持有（`/public/routing-worker.js`，主线程直连仅作降级）；每 60 秒 `POST /feed/refresh?reload=0` + `router.refresh()`，点「刷新」时 `POST /feed/refresh` + `router.refresh()`（并重置 60 秒节奏） |
 | 校验 | Elysia `t`（路由 query）+ Zod 4（上游响应，仅服务端）；URL 归一化零依赖 |
 | 构建 | `furin build --target bun` + `tsc --noEmit` |
 | 测试 | Vitest 5（当前 17 个文件 / 217 个用例） |

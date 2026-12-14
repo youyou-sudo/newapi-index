@@ -14,7 +14,12 @@
  * .env auto-loading without touching the main server. Isolated live-relay probes
  * run on 3212/3213/3214 with their own mock upstream (C28/C29/C40). C38 opens a
  * real WebSocket (Bun's native client) against /feed/routing/stream and asserts
- * an upgraded handshake plus at least one JSON batch frame.
+ * an upgraded handshake plus at least one JSON batch frame, and checks that the
+ * prebuilt SharedWorker script (/public/routing-worker.js) is downloadable from
+ * an opaque origin with a JS content-type *and* that the served body is the
+ * current worker (it still carries the feed/routing/stream path and
+ * partysocket's backoff-reconnect config, so a stale artifact cannot pass on
+ * status/MIME/ACAO alone); skipped when the artifact is absent.
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
@@ -54,6 +59,13 @@ const BUILD_TARGET_DIR = path.join(BUILD_DIR, 'bun')
 const CLIENT_DIR = path.join(BUILD_TARGET_DIR, 'client')
 const BUILD_MANIFEST = path.join(BUILD_DIR, 'manifest.json')
 const SERVER_ENTRY = path.join(BUILD_TARGET_DIR, 'server.js')
+// 轨迹流的 SharedWorker 脚本不是框架产物：scripts/build-worker.mjs 把它预构建成
+// 一个固定名字的文件（不能带 hash，页面里的 URL 是写死的）。public/ 在应用里挂在
+// /public/ 下（见 src/pages/layout.tsx 的 favicon），所以页面引用的路径和 C38 探测
+// 的路径都是 /public/routing-worker.js。
+const ROUTING_WORKER_SOURCE = path.join(ROOT, 'public', 'routing-worker.js')
+const ROUTING_WORKER_BUILT = path.join(BUILD_TARGET_DIR, 'public', 'routing-worker.js')
+const ROUTING_WORKER_URL = '/public/routing-worker.js'
 const ENV_FILE_PATH = path.join(ROOT, '.env')
 // Snapshot the real user .env only in memory; it must never be written by this suite.
 const INITIAL_ENV = existsSync(ENV_FILE_PATH) ? readFileSync(ENV_FILE_PATH) : null
@@ -262,6 +274,30 @@ function sectionOf(text, startMarker, endMarker) {
   if (start === -1) return ''
   const end = endMarker ? text.indexOf(endMarker, start + 1) : -1
   return end === -1 ? text.slice(start) : text.slice(start, end)
+}
+
+// 静态断言“这段源码里有没有这行代码”之前，先把注释剥掉。
+//
+// 为什么必须剥：只用 indexOf / 正则匹配原文时，文档注释就能替真实现顶包——上一轮
+// 验收就是这么漏的，routing.tsx 的注释里写着「而不是 `new SharedWorker(new URL(...))`」，
+// 于是构造被删掉之后 /new SharedWorker(/ 仍然命中；worker 的注释与**类型声明**里也分别
+// 出现过 `onconnect` / `postMessage`，`indexOf` 一样会 PASS。
+//
+// 做法刻意做得笨：逐行砍掉 `//` 之后的部分，再把 `/* ... *\/` 非贪婪全局替换掉。
+// 行内 `'http://…'` 这种字符串里的 `//` 会被一起砍掉（宁可多剥一点）——剥出来的文本
+// 只用于“存在/不存在”判定，不参与任何取值；而且这里需要断言的那几处
+// （`new SharedWorker(` / `new PartySocket(` / `feed/routing/stream` / `onconnect = ` /
+// `.postMessage(`）都不在含 `//` 的字符串里，剥多了只会让否定断言更严格
+// （注释里提到 `fetch(` 不再假红），不会让肯定断言假过。
+function stripComments(source) {
+  return source
+    .split('\n')
+    .map((line) => {
+      const at = line.indexOf('//')
+      return at === -1 ? line : line.slice(0, at)
+    })
+    .join('\n')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
 }
 
 function routePageSource() {
@@ -634,6 +670,22 @@ async function runChecks() {
     assert(!existsSync(path.join(ROOT, 'vite.config.ts')), 'vite.config.ts still exists')
     assert((pkg.scripts.dev || '').indexOf('bun ') === 0, 'dev script does not start with bun: ' + pkg.scripts.dev)
     assert((pkg.scripts.dev || '').indexOf('src/server.ts') !== -1, 'dev script does not serve src/server.ts: ' + pkg.scripts.dev)
+    // SharedWorker 的入口必须先被预构建成固定文件 public/routing-worker.js：页面里的
+    // URL 是写死的（不能带 hash），所以 dev / build / build:binary 都要在跑框架之前先跑
+    // scripts/build-worker.mjs，否则页面引用的是上一次的旧产物、或者根本 404。
+    // build:binary（`--compile embed`）也算构建入口：单文件二进制同样把 public/ 打进产物，
+    // 少了这一步，打出来的二进制里就是上一个版本的 worker 或者干脆没有。
+    // 这里只要求三条脚本都“提到了”这一步（bun 不会跑 pre/post 生命周期脚本，所以
+    // 一定是串在同一条命令里），不苛求具体写法。
+    const workerBuildScript = path.join(ROOT, 'scripts', 'build-worker.mjs')
+    assert(existsSync(workerBuildScript), 'scripts/build-worker.mjs is missing (the routing SharedWorker prebuild step)')
+    for (const name of ['dev', 'build', 'build:binary']) {
+      const script = String((pkg.scripts && pkg.scripts[name]) || '')
+      assert(
+        /(build-worker|build:worker|worker:build)/.test(script),
+        'package.json "' + name + '" does not run the routing SharedWorker prebuild (scripts/build-worker.mjs): ' + script,
+      )
+    }
     assert(existsSync(path.join(ROOT, 'src', 'lib', 'balance', 'derive.ts')), 'src/lib/balance missing')
     assert(existsSync(path.join(ROOT, 'src', 'server', 'balance.server.ts')), 'src/server/balance.server.ts missing')
     assert(!existsSync(path.join(ROOT, OLD_LIB_DIR)), 'legacy library directory still exists')
@@ -661,8 +713,15 @@ async function runChecks() {
         elysia: pkg.dependencies.elysia,
         dev: pkg.scripts.dev,
       },
+      workerPrebuild: {
+        script: path.relative(ROOT, workerBuildScript),
+        artifact: 'public/routing-worker.js',
+        dev: pkg.scripts.dev,
+        build: pkg.scripts.build,
+        buildBinary: pkg.scripts['build:binary'],
+      },
     }
-    return 'balance-panel; bun.lock; no pnpm state; @teyik0/furin + elysia, no TanStack/Vite/Nitro/Redact; bunfig.toml + furin.config.ts; dev = bun --hot src/server.ts; src/lib/balance + src/server/balance.server.ts; removed legacy + provider routes/components; BALANCE_* in .env.example'
+    return 'balance-panel; bun.lock; no pnpm state; @teyik0/furin + elysia, no TanStack/Vite/Nitro/Redact; bunfig.toml + furin.config.ts; dev = ' + pkg.scripts.dev + '; src/lib/balance + src/server/balance.server.ts; removed legacy + provider routes/components; BALANCE_* in .env.example; dev/build/build:binary all prebuild the routing SharedWorker (scripts/build-worker.mjs)'
   })
 
   await check('C03', 'Bun 1.4.4, furin build manifest, health endpoints and server process', async () => {
@@ -1406,10 +1465,25 @@ async function runChecks() {
     // 手动刷新是唯一的第二条客户端请求：它不取数据，只 POST 一次让服务端失效缓存。
     const refreshRequestFile = path.join(ROOT, 'src', 'features', 'dashboard', 'refresh-request.ts')
     assert(existsSync(refreshRequestFile), 'src/features/dashboard/refresh-request.ts is missing (manual refresh request)')
+    // 传输层改成「SharedWorker 独占一条 partysocket + 页面侧 MessagePort」：worker 才是
+    // 真正开 ws 的地方（同源同名的 SharedWorker 全浏览器只有一个实例，多标签页/多个
+    // iframe 复用同一条连接）；routing.tsx 只留同为 ws 的主线程降级路径——sandbox
+    // iframe 是不透明源，SharedWorker 可能构造失败或脚本加载失败。两条通路都要断言。
+    const workerFile = path.join(ROOT, 'src', 'features', 'routing', 'routing.worker.ts')
+    assert(
+      existsSync(workerFile),
+      'src/features/routing/routing.worker.ts is missing (the SharedWorker that owns the single routing ws)',
+    )
+    // worker 也是客户端源码，同样不许自己发 HTTP。所以它**不进** allowlist：把整个文件
+    // 加进 allowlist 等于让下面这条全局扫描对它失效（上一轮就是这么自相矛盾的——一边
+    // 扫 `fetch(`、一边把 worker 豁免掉，等于取消了覆盖）。worker 侧“不许 fetch(”由
+    // 后面那条针对 routing.worker.ts 的否定断言兜底，那才是唯一的口子。
     const fetchAllowed = [streamFile, refreshRequestFile]
     const fetchHits = []
     for (const file of clientFiles) {
-      const text = fileText(file)
+      // 注释不是代码：注释里解释“这里不许 fetch(”不该把扫描点红。剥掉注释后，真的
+      // fetch( / axios / useSWR 调用一个都跑不掉。
+      const text = stripComments(fileText(file))
       for (const pattern of ['fetch(', 'axios', 'useSWR']) {
         if (text.indexOf(pattern) !== -1 && fetchAllowed.indexOf(file) === -1) {
           fetchHits.push(path.relative(ROOT, file) + ':' + pattern)
@@ -1417,19 +1491,152 @@ async function runChecks() {
       }
     }
     assert(fetchHits.length === 0, 'client data fetching remains outside the routing stream and the refresh endpoint: ' + fetchHits.join(', '))
-    const stream = fileText(streamFile)
-    // 数据通路是一条同源 ws（partysocket 负责重连）：路径不变，但传输层已经不是
-    // EventSource，客户端也不再自己拼 URL 去 fetch 增量。
-    assert(stream.indexOf('new PartySocket(') !== -1, 'routing stream does not open a PartySocket')
+    // 断言前先剥掉注释：这两个文件的文档注释里就写着要验的那几个词（routing.tsx 的
+    // 「而不是 `new SharedWorker(new URL(...))`」、worker 的「onconnect」），不剥的话
+    // 实现真被删掉也照样 PASS。下面所有源码断言都跑在剥完注释的文本上。
+    const stream = stripComments(fileText(streamFile))
+    const worker = stripComments(fileText(workerFile))
+    // 数据通路仍然是一条同源 ws（partysocket 负责重连），路径不变；变化的只是“谁来开”：
+    // worker 侧必须开连接，routing.tsx 侧必须保留降级用的主线程直连。两侧都断言，
+    // 失败文案点名是哪一侧缺。
+    assert(
+      worker.indexOf('new PartySocket(') !== -1,
+      'routing SharedWorker does not open the ws: src/features/routing/routing.worker.ts has no "new PartySocket("',
+    )
+    assert(
+      worker.indexOf("basePath: 'feed/routing/stream'") !== -1,
+      'routing SharedWorker does not target the /feed/routing/stream ws path (routing.worker.ts)',
+    )
+    assert(
+      stream.indexOf('new PartySocket(') !== -1,
+      'routing.tsx lost its main-thread PartySocket fallback (sandbox iframes may get no SharedWorker)',
+    )
     assert(
       stream.indexOf("basePath: 'feed/routing/stream'") !== -1,
-      'routing stream does not target the /feed/routing/stream ws path',
+      'routing.tsx main-thread fallback does not target the /feed/routing/stream ws path',
     )
-    assert(stream.indexOf('EventSource') === -1, 'routing stream still uses EventSource instead of a ws')
+    // 复用是这次改造的验收核心：页面必须用 SharedWorker（而不是自己 new PartySocket
+    // 就完事），脚本 URL 必须是预构建出来的固定文件，名字必须是固定的那个——
+    // 只有同名才会被浏览器复用成同一个实例（同一个实例 = 全页一条 ws）。
+    assert(
+      /new\s+SharedWorker\s*\(/.test(stream),
+      'routing.tsx does not construct a SharedWorker (comments stripped; a comment mentioning it does not count); each view would still open its own ws',
+    )
+    assert(
+      stream.indexOf('/public/routing-worker.js') !== -1,
+      'routing.tsx does not load the prebuilt SharedWorker from /public/routing-worker.js',
+    )
+    assert(
+      /name:\s*['"]routing-stream['"]/.test(stream),
+      'routing.tsx does not give the SharedWorker the fixed name "routing-stream"; without it there is no reuse',
+    )
+    // 降级通路只允许在**失败之后**才被走通。上一轮的断言只要求 routing.tsx 里“存在
+    // `new PartySocket(`”，于是「把 connectDirect() 提到挂载时无条件执行、worker 降格成
+    // 装饰（两条 ws 并存、页面根本不看 worker 的帧）」这种回归也会全 PASS。所以这里锁
+    // 的是结构，而不是“某个字符串出现过”：
+    //   1) 降级函数 degradeToDirect 存在，并带“已停止 / 已降级就不再尝试”的守卫
+    //      （`if (stopped || mode === 'direct') return`）——没有它，每次失败都会再挂一次
+    //      worker、再开一条 ws；
+    //   2) 挂载时的首次失败分支必须是 `if (!attachWorker()) { mode = 'direct'; connectDirect() }`：
+    //      主线程直连只在这条分支里发生，绝不能在 worker 之前无条件发生；模式默认值必须是
+    //      'worker'（先试 SharedWorker）；
+    //   3) 主线程直连 connectDirect() 的**调用点数量**恰好 3 处（降级函数内 / direct 模式下
+    //      按可见性重连 / 挂载时 attachWorker() 失败）。用计数而不是“存在即通过”，是因为
+    //      要挡的回归正是“多出一处会在 worker 活着时也被执行的 connectDirect()”；
+    //      disconnectDirect() 里的子串不算（见正则的负向后顾排除），定义处 `const connectDirect =` 也不算；
+    //   4) degradeToDirect() 的每一处调用点都必须落在失败语境里（worker 的 error 事件 /
+    //      worker 装死的 watchdog 超时 / 端口 write 抛错的 catch / attachWorker() 返回 false）。
+    //      这里用“逐处校验语境”而不是“数量等于 N”：失败路径的数量本来就该随实现增减
+    //      （刚加了 watchdog 就多一处），而回归的样子永远是“有一处不在失败语境里”；
+    //   5) routing.tsx 里只有一处 `new PartySocket(`（就在 connectDirect 里）：worker 活着时
+    //      页面不会自己再开第二条 ws；
+    //   6) 降级还得有触发源：worker 构造成功但永远不回消息时要有 watchdog，否则页面会一直
+    //      停在“等帧、帧永远不来”（比降级更糟）。
+    const degradeFn = sectionOf(stream, 'const degradeToDirect =', 'const onVisibilityChange')
+    assert(
+      degradeFn.length > 0,
+      'routing.tsx has no "const degradeToDirect = ... const onVisibilityChange" section (the main-thread fallback for sandbox iframes; if it was renamed, update C26 with it)',
+    )
+    assert(
+      /if\s*\(\s*stopped\s*\|\|\s*mode\s*===\s*['"]direct['"]\s*\)\s*return/.test(degradeFn),
+      'degradeToDirect() has no "already stopped / already direct" guard; it would retry the SharedWorker on every failure',
+    )
+    assert(
+      /mode\s*=\s*['"]direct['"]/.test(degradeFn) && (degradeFn.match(/(?<![A-Za-z_$.])connectDirect\(\)/g) || []).length === 1,
+      'degradeToDirect() must switch to direct mode and open exactly one main-thread socket',
+    )
+    assert(
+      /mode[^=\n]*=\s*['"]worker['"]/.test(stream),
+      'routing.tsx does not start in worker mode (mode must default to "worker" so the SharedWorker is tried first)',
+    )
+    assert(
+      /\n\s*if\s*\(\s*!attachWorker\(\)\s*\)\s*\{[^}]*mode\s*=\s*['"]direct['"][^}]*connectDirect\(\)/.test(stream),
+      'routing.tsx does not fall back to the direct socket inside "if (!attachWorker())" — the main-thread ws must only open after the worker failed',
+    )
+    const attachFailureBranches = (stream.match(/if\s*\(\s*!attachWorker\(\)\s*\)/g) || []).length
+    assert(
+      attachFailureBranches === 2,
+      'routing.tsx must gate the SharedWorker on exactly two "if (!attachWorker())" branches (mount + re-attach on visibility), found ' + attachFailureBranches,
+    )
+    const directCallSites = (stream.match(/(?<![A-Za-z_$.])connectDirect\(\)/g) || []).length
+    assert(
+      directCallSites === 3,
+      'routing.tsx opens the main-thread ws from ' + directCallSites + ' call sites; exactly 3 are allowed (degradeToDirect / direct-mode visibility reconnect / attachWorker() failure) — any extra one means the direct ws can open while the SharedWorker is alive',
+    )
+    const degradeCallSites = [...stream.matchAll(/degradeToDirect\(\)/g)]
+    assert(
+      degradeCallSites.length >= 3,
+      'degradeToDirect() is called from only ' + degradeCallSites.length + ' sites; the known worker-failure paths (error event / watchdog timeout / port write failure / attachWorker() === false) are gone',
+    )
+    for (const site of degradeCallSites) {
+      // 每处调用点的前 260 个字符里必须能看到它所在的失败语境；这样“把 degradeToDirect()
+      // 挪到挂载时无条件执行”（计数可以不变）不会被蒙过去。
+      const before = stream.slice(Math.max(0, site.index - 260), site.index)
+      assert(
+        /catch|addEventListener\(\s*['"]error['"]|if\s*\(\s*!attachWorker\(\)\s*\)|setTimeout\(/.test(before),
+        'degradeToDirect() is called outside a worker-failure branch (error event / watchdog timeout / catch / attachWorker() === false); the SharedWorker must stay the primary path',
+      )
+    }
+    assert(
+      (stream.match(/new\s+PartySocket\(/g) || []).length === 1,
+      'routing.tsx constructs more than one PartySocket; the page must keep exactly one fallback socket (inside connectDirect)',
+    )
+    // 「worker 装死」的兜底：attachWorker() 返回 true（构造没抛、error 事件也没来）但永远不来
+    // 帧时，降级必须还有第二个触发源——当前实现是第一条消息到来之前倒计时的 watchdog。
+    assert(
+      /WORKER_WATCHDOG_MS/.test(stream) && /clearWatchdog\(\)/.test(stream),
+      'routing.tsx has no worker watchdog (WORKER_WATCHDOG_MS / clearWatchdog): a SharedWorker that never answers would leave the page waiting for frames forever',
+    )
+    // worker 侧的证据：端口真的接上了、帧真的发回去了。这里刻意收得比 indexOf 紧——
+    // worker 文件的**类型声明**里也含 `onconnect`（`{ onconnect: ((event: MessageEvent) => void) | null }`），
+    // 注释里也提过 `postMessage`，所以只认真实形态：`onconnect = (` 这种赋值（或
+    // `addEventListener('connect', …)` 注册），以及 `.postMessage(` 调用。
+    const portHandlerAssigned =
+      /\bonconnect\s*=\s*(?:function\b|async\b|\()/.test(worker) ||
+      /addEventListener\(\s*['"]connect['"]/.test(worker)
+    assert(
+      portHandlerAssigned,
+      'routing.worker.ts accepts no MessagePorts (no "onconnect = (" assignment, no addEventListener("connect")) — a type declaration is not a handler',
+    )
+    assert(
+      /\.postMessage\s*\(/.test(worker),
+      'routing.worker.ts never calls postMessage(...); frames would never reach the page',
+    )
+    // 否定断言对两侧都做：worker 与降级通路都不许偷偷换成 HTTP 取数/轮询。
+    for (const [label, source] of [
+      ['routing.worker.ts', worker],
+      ['routing.tsx', stream],
+    ]) {
+      assert(source.indexOf('EventSource') === -1, label + ' still uses EventSource instead of a ws')
+      assert(source.indexOf('fetch(') === -1, label + ' fetches over HTTP instead of pushing over the ws')
+      assert(source.indexOf('/feed/routing?after=') === -1, label + ' still polls /feed/routing?after= instead of pushing over the ws')
+    }
+    // 暂停/恢复只能由页面发起：worker 里没有 document，visibilitychange 必须留在
+    // routing.tsx（切后台断开、切回前台重连都靠页面给端口发消息）。
     assert(stream.indexOf('visibilitychange') !== -1, 'routing stream does not pause on visibilitychange')
     assert(
-      stream.indexOf('fetch(') === -1 && stream.indexOf('/feed/routing?after=') === -1,
-      'routing stream still polls /feed/routing?after= instead of pushing over the ws',
+      worker.indexOf('visibilitychange') === -1,
+      'routing.worker.ts watches visibilitychange; the worker has no document, only the page can',
     )
     const refreshRequest = fileText(refreshRequestFile)
     assert(refreshRequest.indexOf("'/feed/refresh'") !== -1, 'refresh request helper does not POST /feed/refresh')
@@ -1448,13 +1655,29 @@ async function runChecks() {
       clientFetchHits: fetchHits,
       allowedClientFetch: path.relative(ROOT, streamFile),
       allowedClientMutation: path.relative(ROOT, refreshRequestFile),
-      streamTransport: 'websocket',
+      // 传输层现在是「SharedWorker 持唯一一条 partysocket + 页面侧降级」，字段值随之
+      // 细化；原有字段名保留，另加 worker/降级两侧的证据字段。
+      streamTransport: 'websocket-shared-worker',
       streamPath: 'feed/routing/stream',
+      streamWorker: path.relative(ROOT, workerFile),
+      streamWorkerScript: '/public/routing-worker.js',
+      streamSharedWorkerName: 'routing-stream',
+      streamWorkerOpensSocket: true,
+      streamFallback: 'main-thread PartySocket (routing.tsx; sandbox iframe / worker load failure)',
+      streamPauseOwner: 'routing.tsx visibilitychange -> MessagePort',
+      // worker 不在 fetch allowlist 里（它必须和别的客户端源码一样被全局扫描覆盖）；
+      // 这条字段只记录“worker 是被扫描到的客户端文件之一”。
+      streamWorkerFetchAllowlisted: false,
+      streamWorkerScannedAsClientFile: clientFiles.indexOf(workerFile) !== -1,
+      streamFallbackCallSites: directCallSites,
+      streamDegradeCallSites: degradeCallSites.length,
+      streamAttachFailureBranches: attachFailureBranches,
+      streamCommentsStripped: true,
       refreshHook: path.relative(ROOT, refreshHookFile),
       refreshUsesRouter: true,
       refreshDirectFetch: false,
     }
-    return 'no navigate/resetScroll: search text and filters are local state over the loaded payload; ' + navigateCalls + ' toolbar navigate() call; periodic + manual page refresh use router.refresh(); client network is only the ws stream /feed/routing/stream (data) and POST /feed/refresh (cache invalidation, no data)'
+    return 'no navigate/resetScroll: search text and filters are local state over the loaded payload; ' + navigateCalls + ' toolbar navigate() call; periodic + manual page refresh use router.refresh(); routing network is a single ws /feed/routing/stream owned by the SharedWorker (routing.worker.ts, reused through the fixed name "routing-stream" and the prebuilt /public/routing-worker.js, source assertions run on comment-stripped text) with a main-thread PartySocket fallback that is only reachable after the worker fails (' + directCallSites + ' connectDirect() call sites, ' + degradeCallSites.length + ' degradeToDirect() call sites, ' + attachFailureBranches + ' attachWorker() failure branches, "stopped || mode === \'direct\'" no-retry guard); the worker is not in the fetch allowlist; the only other client request is POST /feed/refresh (cache invalidation, no data)'
   })
 
   // --- task-8 relay Bearer auth checks ------------------------------------
@@ -2079,7 +2302,7 @@ async function runChecks() {
     return 'typing filters the loaded list locally (no navigate/timer/debounce/request); /?q=WorkBuddy still renders the initial narrowed list from the URL (3 / 4) with q=WorkBuddy in __FURIN_DATA__; default search empty'
   })
 
-  await check('C38', 'sandboxed-iframe CORS: preflight, document, /_client assets and the /feed/routing/stream ws', async () => {
+  await check('C38', 'sandboxed-iframe CORS: preflight, document, /_client + SharedWorker assets and the /feed/routing/stream ws', async () => {
     const preflight = await fetch(BASE + '/', {
       method: 'OPTIONS',
       headers: {
@@ -2123,6 +2346,89 @@ async function runChecks() {
     const clientAssets = readdirSync(CLIENT_DIR)
     const webFonts = clientAssets.filter((name) => /\.(woff2?|ttf|otf)$/i.test(name))
     assert(webFonts.length === 0, 'bundled web font assets should be gone: ' + webFonts.join(', '))
+
+    // SharedWorker 的脚本是页面里唯一“按固定 URL 再下载一次”的资源：sandbox iframe
+    // 是不透明源，浏览器按跨源规则取它，所以它也得带 ACAO:*，而且 content-type 必须
+    // 被认成 JS（否则会按 MIME 拒绝执行）。产物由 scripts/build-worker.mjs 预构建：
+    // 源码侧 public/routing-worker.js，构建时拷进 .furin/build/bun/public/。
+    // 判定依据是“构建产物”：只有 .furin/build/bun/public/routing-worker.js 真的存在
+    // （= build-worker 预构建过 + furin 把 public/ 拷进了产物）才断言。产物不存在时这条
+    // SKIP 而不是 FAIL：worker 预构建失败该由别的检查暴露（C02 验 scripts/build-worker.mjs
+    // 与 dev/build 的串联、C26 验 worker 源码），C38 只负责“产物在服务端能被 opaque
+    // origin 取到”，不该因为生成物还没跑出来（public/routing-worker.js 是 .gitignore 的
+    // 生成物）或 build 早于 worker 改造而假红。
+    const workerBuiltExists = existsSync(ROUTING_WORKER_BUILT)
+    const workerSourceExists = existsSync(ROUTING_WORKER_SOURCE)
+    let workerAsset = {
+      skipped: true,
+      path: ROUTING_WORKER_URL,
+      reason:
+        path.relative(ROOT, ROUTING_WORKER_BUILT) +
+        ' is missing (' +
+        (workerSourceExists
+          ? 'the source artifact exists but the build predates the worker prebuild — run "bun run build"'
+          : 'scripts/build-worker.mjs has not produced it') +
+        ') — skipped, not failed',
+    }
+    if (workerBuiltExists) {
+      const workerResponse = await fetch(BASE + ROUTING_WORKER_URL, {
+        headers: { origin: 'null' },
+        signal: AbortSignal.timeout(10000),
+      })
+      const workerBody = await workerResponse.text()
+      const workerHeaders = headersToObject(workerResponse.headers)
+      // 静态挂载点不对时，失败文案要能直接指出真身（只做诊断，不参与断言）。
+      let aliasNote = ''
+      if (workerResponse.status !== 200) {
+        const alias = await fetch(BASE + '/' + path.basename(ROUTING_WORKER_URL), {
+          headers: { origin: 'null' },
+          signal: AbortSignal.timeout(10000),
+        })
+        await alias.text()
+        aliasNote = '; /' + path.basename(ROUTING_WORKER_URL) + ' -> ' + alias.status
+      }
+      assert(
+        workerResponse.status === 200,
+        ROUTING_WORKER_URL + ' is not downloadable by an opaque origin: ' + workerResponse.status + aliasNote,
+      )
+      assert(workerBody.length > 0, ROUTING_WORKER_URL + ' is empty (the SharedWorker would fail to start)')
+      assert(
+        /javascript/i.test(workerHeaders['content-type'] || ''),
+        ROUTING_WORKER_URL + ' is not served as JS (shared workers refuse a non-JS MIME): ' + workerHeaders['content-type'],
+      )
+      assert(
+        workerHeaders['access-control-allow-origin'] === '*',
+        ROUTING_WORKER_URL + ' lacks Access-Control-Allow-Origin for the opaque origin: ' + workerHeaders['access-control-allow-origin'],
+      )
+      // 状态码 / MIME / ACAO 都对的**陈旧产物**同样是 200 + JS + ACAO：上一版 worker（甚至
+      // 一个只会 postMessage 的空壳）照样能过前面三条。所以再加内容检查，确认服务端真的
+      // 在发当前这一版 worker：
+      //   1) 还指着那条路径（`basePath: "feed/routing/stream"`，打包后是双引号）；
+      //   2) 还带着 partysocket 的退避重连机器（`minReconnectionDelay` 来自我们自己的
+      //      配置、`reconnectionDelayGrowFactor` 来自 partysocket 的默认值）——这两串是
+      //      `grep -c` 过 public/routing-worker.js 确认存在的，不是猜的。
+      assert(
+        workerBody.indexOf('feed/routing/stream') !== -1,
+        ROUTING_WORKER_URL + ' does not reference the /feed/routing/stream ws path — stale worker artifact (build predates the current routing worker)',
+      )
+      const reconnectMarkers = ['minReconnectionDelay', 'reconnectionDelayGrowFactor']
+      const missingReconnectMarkers = reconnectMarkers.filter((marker) => workerBody.indexOf(marker) === -1)
+      assert(
+        missingReconnectMarkers.length === 0,
+        ROUTING_WORKER_URL + ' lost partysocket\'s reconnect machinery (' + missingReconnectMarkers.join(', ') + ') — stale or hand-rolled worker artifact',
+      )
+      workerAsset = {
+        skipped: false,
+        path: ROUTING_WORKER_URL,
+        status: workerResponse.status,
+        contentType: workerHeaders['content-type'],
+        allowOrigin: workerHeaders['access-control-allow-origin'],
+        bytes: workerBody.length,
+        // 内容证据：路径还在、重连机器还在（这两条才是“当前这一版 worker”的指纹）。
+        bodyHasStreamPath: true,
+        bodyReconnectMarkers: reconnectMarkers,
+      }
+    }
 
     // 旧的 /_serverFn + x-tsr-serverfn/CSRF 协议随 TanStack 一起删掉了。iframe 里唯一
     // 还会主动发的请求是轨迹 ws 连接。ws 握手不走 CORS（101 响应上的 ACAO 浏览器不
@@ -2189,6 +2495,7 @@ async function runChecks() {
         status: asset.status,
         allowOrigin: assetHeaders['access-control-allow-origin'],
       },
+      routingWorkerAsset: workerAsset,
       routingStream: {
         path: '/feed/routing/stream',
         transport: 'websocket',
@@ -2203,7 +2510,10 @@ async function runChecks() {
       },
       webFontAssets: webFonts.length,
     }
-    return 'OPTIONS 204 + ACAO/allow-headers/methods; document ACAO:* exposing x-furin-build-id; /_client/' + assetName + ' 200 with ACAO; /feed/routing/stream is no longer an HTTP/SSE endpoint (plain GET ' + plainFeed.status + ') and a real ws handshake opened in ' + wsProbe.ms + ' ms with a ' + feedText.length + '-byte JSON batch (rows/feed/source, source.state=' + feedJson.source.state + '); no web font assets'
+    const workerDetail = workerAsset.skipped
+      ? ROUTING_WORKER_URL + ' skipped (' + workerAsset.reason + ')'
+      : ROUTING_WORKER_URL + ' ' + workerAsset.status + ' ' + workerAsset.contentType + ' + ACAO ' + workerAsset.allowOrigin + ' (' + workerAsset.bytes + ' bytes, body carries feed/routing/stream + partysocket reconnect markers)'
+    return 'OPTIONS 204 + ACAO/allow-headers/methods; document ACAO:* exposing x-furin-build-id; /_client/' + assetName + ' 200 with ACAO; ' + workerDetail + '; /feed/routing/stream is no longer an HTTP/SSE endpoint (plain GET ' + plainFeed.status + ') and a real ws handshake opened in ' + wsProbe.ms + ' ms with a ' + feedText.length + '-byte JSON batch (rows/feed/source, source.state=' + feedJson.source.state + '); no web font assets'
   })
 
   await check('C39', 'each account shows its readAt as the data update time', async () => {

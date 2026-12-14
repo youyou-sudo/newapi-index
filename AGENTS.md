@@ -24,6 +24,12 @@
 - **验证只跑 `bunx tsc --noEmit`**。除非用户明确要求，不要跑 `furin build`、`bun run verify`（两者都要构建产物）。
 - **数据只有一条通路**：路由 loader。客户端只允许一条同源 ws 长连接 —— `ws(s)://<同源>/feed/routing/stream`
   （取数；服务端每 300ms 攒批推一帧纯 JSON）与一条 `POST /feed/refresh`（只失效服务端缓存）。
+  这条 ws 由 **SharedWorker 独占**（`src/features/routing/routing.worker.ts`，预构建成固定路径的
+  `public/routing-worker.js`，固定名 `routing-stream`）：同源 + 同名 + 同 URL 的 SharedWorker 全浏览器
+  只有一个实例，各标签页 / iframe 通过 `MessagePort` 复用它（页面只上报可见性、收帧，解析与合并仍留在页面）。
+  sandbox iframe（不透明源）里 SharedWorker 可能构造就抛、或脚本 404 / 被 CSP 挡，那种嵌入下由
+  `routing.tsx` 的**主线程直连**降级到同一条 ws——但降级只许在 worker 失败之后才走通
+  （`degradeToDirect()` + worker 装死的 watchdog），不许把它提成无条件执行（那就成了两条 ws）。
   新增 `fetch` 一律视为设计错误；也不要用 `EventSource`（SSE 已整体换成 ws）。
 - **改了标签/格式化/派生逻辑**，对应纯函数模块的测试就是验收口径：`bun run test`（vitest）。
 
@@ -42,6 +48,7 @@ src/features/dashboard/refresh-request.ts  客户端 refresh 的唯一出口（/
 src/features/dashboard/sort-select.tsx     排序下拉的 SSR 降级按钮 + 触发器常量（懒加载触发器）
 src/features/dashboard/sort-select-impl.tsx Radix Select 实现（异步 chunk，别并回首屏）
 src/features/routing/routing.tsx   请求路径区块：section + ws 订阅 + 舞台渲染（Types/Mutations/Route/Subcomponents）
+src/features/routing/routing.worker.ts SharedWorker：独占那条 ws（partysocket + 端口池 / 可见性 / 心跳）
 src/features/routing/labels.ts     轨迹文案纯函数（有测试）
 src/features/routing/ghosts.ts     幽灵轨迹的增减纯函数（有测试）
 src/features/routing/motion.ts     光点运动纯函数（有测试）
@@ -55,6 +62,7 @@ src/components/ui/                 基础 UI 原语（button/card/badge/input/pr
 src/components/app-layout.tsx      文档外壳（正文 + 页脚）
 src/server/*.server.ts             server-only 数据层：balance / routing / reveal / routing-ws（ws 广播池）
 src/styles/app.css                 Tailwind v4 + oklch 设计令牌
+scripts/build-worker.mjs           SharedWorker 预构建：routing.worker.ts → public/routing-worker.js（dev/build/build:binary 先跑它）
 scripts/verify.mjs                 验收脚本（需要构建产物，默认不跑）
 ```
 
