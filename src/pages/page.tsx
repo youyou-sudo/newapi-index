@@ -541,7 +541,7 @@ export const route = defineRoute('/')
       view: t.Optional(t.String()),
     }),
   })
-  .loader(async () => {
+  .loader(async ({ log }) => {
     const [snapshot, routing] = await Promise.all([
       loadBalanceSnapshot(),
       loadRoutingSeed(800),
@@ -554,6 +554,15 @@ export const route = defineRoute('/')
       // 生产构建里这里恒为 false，server 端已经把身份抹成 ***。
       { reveal: snapshot.source.revealed },
     )
+    // Furin 0.9 的结构化日志：ISR 渲染的 wide event 带上这次快照的来源与缓存命中。
+    log.set({
+      dashboard: {
+        accounts: dashboard.summary.accountCount,
+        source: snapshot.source.mode,
+        cache: snapshot.source.cache,
+        routingSeed: Boolean(routing),
+      },
+    })
     // 控制台入口在请求时从进程环境读取：同一份构建可以部署多份，各自指向
     // 不同的 new-api，不需要重新打包。
     return {

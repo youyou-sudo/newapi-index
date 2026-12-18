@@ -13,6 +13,9 @@ import tailwind from "bun-plugin-tailwind";
 export default defineConfig({
   rootDir: ".",
   pagesDir: "src/pages",
+  // 浏览器侧 evlog HTTP drain（/_furin/ingest）；服务端日志由 src/server.ts 的
+  // initLogger() + furin({ logger }) 配置。
+  clientLogging: true,
   style: "nextjs",
   serverEntry: "src/server.ts",
   plugins: [{ ...tailwind, buildOnly: true }],

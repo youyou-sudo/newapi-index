@@ -24,7 +24,7 @@
     "@xyflow/react": "^13.1.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "elysia": "2.0.0-rc.6",
+    "elysia": "2.0.0-rc.9",
     "evlog": "^2.40.1",
     "exact-mirror": "1.2.8",
     "lucide-react": "^1.94.0",

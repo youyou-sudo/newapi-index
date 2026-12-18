@@ -1,5 +1,6 @@
 import { furin } from '@teyik0/furin'
 import { Elysia } from 'elysia'
+import { initLogger } from 'evlog'
 import { dashboardApi } from './api/dashboard'
 import { routingApi } from './api/routing'
 import { tempImageApi } from './api/temp-image'
@@ -18,6 +19,14 @@ import { startTempImageSweeper } from './server/temp-image.server'
  * 压缩与 CSS 内联不在这里做：furin 页面响应走自己的流式链路，onAfterHandle /
  * mapResponse 改不到；压缩交给反向代理（仓库文档已按此口径描述）。
  */
+
+// Furin 0.9 起 evlog 由应用自己初始化（框架不再代劳）。请求 wide event、loader
+// 上下文里的 log 与浏览器日志 ingest 共用这一份配置；始终开启 PII/密钥脱敏，
+// 避免上游 Authorization 之类的字段进入日志。
+initLogger({
+  env: { service: 'balance-panel' },
+  redact: true,
+})
 
 const DEFAULT_PORT = 3000
 /** 健康检查最多等 4 秒（Docker --timeout=5s 留 1s 余量）：探活不能超过编排预算。 */
@@ -164,7 +173,19 @@ const app = new Elysia()
   .use(routingApi)
   .use(dashboardApi)
   .use(tempImageApi)
-  .use(await furin({ pagesDir: './src/pages', style: 'nextjs' }))
+  .use(
+    await furin({
+      pagesDir: './src/pages',
+      style: 'nextjs',
+      // Furin 0.9 的 evlog 集成：服务端请求 wide event（配置见下方 logger）
+      // 与浏览器事件 ingest（生产构建由 furin.config.ts 的 clientLogging 打包）。
+      clientLogging: true,
+      logger: {
+        exclude: ['/_furin/health/**'],
+        redact: true,
+      },
+    }),
+  )
 
 /**
  * 给 SPA 数据响应盖上 no-store。

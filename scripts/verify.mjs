@@ -2218,7 +2218,7 @@ async function runChecks() {
     assert(lock.indexOf('@teyik0/furin@') !== -1, 'bun.lock does not pin @teyik0/furin')
     const server = fileText(path.join(ROOT, 'src', 'server.ts'))
     assert(
-      /await\s+furin\(\{\s*pagesDir:\s*['"]\.\/src\/pages['"],\s*style:\s*['"]nextjs['"]\s*\}\)/.test(server),
+      /await\s+furin\(\{[\s\S]*?pagesDir:\s*['"]\.\/src\/pages['"][\s\S]*?style:\s*['"]nextjs['"][\s\S]*?\}\)/.test(server),
       'src/server.ts does not mount furin({ pagesDir: "./src/pages", style: "nextjs" })',
     )
     assert(server.indexOf('new Elysia()') !== -1, 'src/server.ts does not construct the Elysia app')
