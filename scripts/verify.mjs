@@ -824,11 +824,30 @@ async function runChecks() {
       Boolean(contentLength) || transferEncoding === 'chunked',
       'response has neither Content-Length nor chunked transfer: ' + JSON.stringify({ contentLength: contentLength, transferEncoding: transferEncoding }),
     )
-    // ISR 60s：Cache-Control 必须带 s-maxage 与 stale-while-revalidate。后台再生成
-    // 的那一次 s-maxage 会降为 0（SWR 语义），所以这里只校验字段存在与 SWR 窗口。
+    // ISR 60s：页面缓存头必须带 s-maxage 与 stale-while-revalidate=60。
+    // furin alpha.17 起（publicCache 不是 platform 时）把 stale-while-revalidate 从
+    // Cache-Control 搬到 CDN-Cache-Control（RFC 9213，只给共享缓存）：浏览器读到的
+    // Cache-Control 变成 `public, max-age=0, must-revalidate, s-maxage=60`，避免
+    // fetch() 直接复用上一轮 body；SWR 窗口在 CDN-Cache-Control 里。两种头位都认，
+    // 但 SWR=60 必须出现在其中之一。后台再生成的那一次 s-maxage 会降为 0（SWR 语义），
+    // 所以这里只校验字段存在与 SWR 窗口。
     const cacheControl = home.headers['cache-control'] || ''
+    const cdnCacheControl = home.headers['cdn-cache-control'] || ''
     assert(/s-maxage=\d+/.test(cacheControl), 'page Cache-Control is missing s-maxage (ISR): ' + cacheControl)
-    assert(/stale-while-revalidate=60/.test(cacheControl), 'page Cache-Control is missing stale-while-revalidate=60: ' + cacheControl)
+    const swrHeader = /stale-while-revalidate=60/.test(cacheControl)
+      ? 'Cache-Control'
+      : /stale-while-revalidate=60/.test(cdnCacheControl)
+        ? 'CDN-Cache-Control'
+        : null
+    assert(
+      swrHeader !== null,
+      'page is missing stale-while-revalidate=60 in Cache-Control and CDN-Cache-Control: ' + JSON.stringify({ cacheControl, cdnCacheControl }),
+    )
+    // SWR 只在 CDN-Cache-Control 时，浏览器那份 Cache-Control 必须显式 must-revalidate，
+    // 否则浏览器会按默认启发式缓存文档。
+    if (swrHeader === 'CDN-Cache-Control') {
+      assert(/must-revalidate/.test(cacheControl), 'Cache-Control without SWR must say must-revalidate: ' + cacheControl)
+    }
     assert(Boolean(home.headers.etag), 'page response is missing ETag')
     const html = home.text
     assert(html.startsWith('<!DOCTYPE html>'), 'missing <!DOCTYPE html>')
@@ -840,7 +859,7 @@ async function runChecks() {
     evidence.homeTitle = title
     assert(title.indexOf('余额面板') !== -1, 'unexpected title: ' + title)
     assert(title.indexOf('4 个账户') !== -1, 'title does not report 4 accounts: ' + title)
-    return 'HTTP 200, text/html, ' + (contentLength ? 'Content-Length ' + contentLength : 'chunked') + ', ISR Cache-Control + ETag, complete document, title="' + title + '"'
+    return 'HTTP 200, text/html, ' + (contentLength ? 'Content-Length ' + contentLength : 'chunked') + ', ISR Cache-Control (' + cacheControl + ') + ' + swrHeader + ' SWR + ETag, complete document, title="' + title + '"'
   })
 
   await check('C06', 'response is a complete document with no deferred insights', async () => {
@@ -1974,6 +1993,13 @@ async function runChecks() {
     assert(
       navCacheControl.indexOf('stale-while-revalidate') === -1,
       'SPA data response still allows stale-while-revalidate: ' + navCacheControl,
+    )
+    // alpha.17 起框架把 SWR 放进 cdn-cache-control，改写时也要一并清掉，否则 CDN 仍会
+    // 按共享缓存复用这份“必须最新”的数据。
+    const navCdnCacheControl = navData.headers.get('cdn-cache-control')
+    assert(
+      navCdnCacheControl === null,
+      'SPA data response still carries cdn-cache-control: ' + navCdnCacheControl,
     )
     const navBody = await navData.text()
     assert(navBody.indexOf('fetchedAt') !== -1, 'SPA data response has no loader payload: ' + navBody.slice(0, 120))

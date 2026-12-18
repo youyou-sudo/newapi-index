@@ -74,7 +74,8 @@ function PageNotFound(_props: NotFoundProps) {
  * 文档外壳。
  *
  * - `mode: "ssg"`：根布局没有 loader，静态外壳；页面（index）用 ISR 才能拿到
- *   `public, max-age=0, s-maxage=60, stale-while-revalidate=60` 的缓存头。
+ *   `cache-control: public, max-age=0, must-revalidate, s-maxage=60` +
+ *   `cdn-cache-control: public, max-age=60, stale-while-revalidate=60` 的缓存头。
  * - `hostThemeInitScript` 必须在任何渲染之前跑：new-api 在 iframe load 之后才下发
  *   主题消息，首屏要先按 ?theme= / 系统偏好把 .dark 打上，否则会闪一下白底。
  * - `<HeadContent />` 在前、静态兜底 meta 在后：页面 head() 声明的 <title>（首页

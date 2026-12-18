@@ -33,11 +33,13 @@ const CORS_EXPOSE_HEADERS = 'x-furin-build-id'
 /**
  * SPA 数据响应必须让浏览器“每次都问服务端”。
  *
- * furin 给这类响应打的是 `public, max-age=0, s-maxage=60, stale-while-revalidate=60`
- * （见框架的 `navigationDataCacheControl`）。其中 `stale-while-revalidate` 会让浏览器
- * 把**上一次**的响应体直接交给 fetch——网络请求照样发出去，但页面拿到的是旧 body，
- * 于是一分钟一轮的刷新每次都拿到上一轮的快照，数据年龄一路涨到一两分钟，看起来
- * 就像“根本没有在刷新”（时间线上还夹着一条后台重新验证请求，很容易误判成没事）。
+ * furin 给这类响应打的是 ISR 缓存头（见框架的 `isrCacheHeaders`）：alpha.17 起是
+ * `cache-control: public, max-age=0, must-revalidate, s-maxage=60` +
+ * `cdn-cache-control: public, max-age=60, stale-while-revalidate=60`（更早版本把
+ * SWR 直接写在 cache-control 里）。`stale-while-revalidate` 会让缓存（老版本里还包括
+ * 浏览器 fetch）把**上一次**的响应体直接交出去——网络请求照样发出去，但页面拿到的
+ * 是旧 body，于是一分钟一轮的刷新每次都拿到上一轮的快照，数据年龄一路涨到一两分钟，
+ * 看起来就像“根本没有在刷新”（时间线上还夹着一条后台重新验证请求，很容易误判成没事）。
  *
  * 这个响应只服务于“我要最新数据”的原地刷新：页面只有一条路由、首屏走的是文档，
  * 缓存 SPA 数据没有任何收益，所以直接 no-store。文档本身的 ISR 缓存头不受影响。
@@ -61,10 +63,13 @@ function isNavigationDataResponse(response: Response): boolean {
 /** 把 SPA 数据响应的缓存头换成 no-store，其余（状态码、body 流）原样保留。 */
 function withNavigationDataCacheControl(response: Response): Response {
   const headers = new Headers(response.headers)
-  if (headers.get('cache-control') === NAVIGATION_DATA_CACHE_CONTROL) return response
+  const alreadyNoStore = headers.get('cache-control') === NAVIGATION_DATA_CACHE_CONTROL
+  if (alreadyNoStore && !headers.has('cdn-cache-control') && !headers.has('cache-tag')) return response
   headers.set('cache-control', NAVIGATION_DATA_CACHE_CONTROL)
-  // cache-tag 只对共享缓存有意义，no-store 下留着只会误导排查。
+  // cache-tag / cdn-cache-control 只对共享缓存有意义，no-store 下留着只会误导排查
+  // （alpha.17 起 SWR 就挂在 cdn-cache-control 上，不清掉 CDN 仍会缓存这份数据）。
   headers.delete('cache-tag')
+  headers.delete('cdn-cache-control')
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
