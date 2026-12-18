@@ -543,6 +543,16 @@
 
 .react-flow__pane {
   cursor: default;
+  /*
+   * @xyflow 默认给 pane 设了 touch-action: none，而整个舞台（连线、节点卡片）
+   * 都渲染在 pane 里：手机上手指落在舞台任意位置，浏览器都当成不可滚动，
+   * 整页滑不动。舞台是只读的（panOnDrag/zoomOnScroll/zoomOnPinch 全关，
+   * 节点不可拖不可选），这里只把纵向滚页和双指缩放还给浏览器；横向滑动
+   * 不放行，避免触发浏览器的横滑历史导航。
+   * 两行写法：不认识 pinch-zoom 的旧浏览器退回 pan-y，至少保证页面能滚。
+   */
+  touch-action: pan-y;
+  touch-action: pan-y pinch-zoom;
 }
 
 .react-flow__attribution {
