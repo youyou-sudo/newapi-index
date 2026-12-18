@@ -1,5 +1,9 @@
+import type { ErrorProps, NotFoundProps } from '@teyik0/furin'
 import { HeadContent, Scripts, defineRootRoute } from '@teyik0/furin'
+import { Link } from '@teyik0/furin/link'
+import { AlertTriangle, Compass, RotateCcw } from 'lucide-react'
 import { AppLayout } from '~/components/app-layout'
+import { Button, buttonVariants } from '~/components/ui/button'
 import { hostThemeInitScript } from '~/lib/theme'
 // 普通 CSS 导入：furin 会把 app.css 编进客户端资产图（外部样式表 <link>），
 // 主题与 Tailwind 工具类因此和 HTML 一起到达，不需要内联样式那一套。
@@ -7,6 +11,64 @@ import '~/styles/app.css'
 // @xyflow/react 的样式在 @layer xyflow 里，必须排在 app.css 之后：图层顺序按首次
 // 声明的顺序定，舞台自己的覆盖规则（app.css 末尾那一块）则完全不进层。
 import '@xyflow/react/dist/style.css'
+
+// I have nothing but my burger and I want nothing more
+
+/**
+ * 最近作用域的错误边界：页面 / loader / head 抛错时渲染。
+ *
+ * furin 的 ErrorProps 只给出安全的公开信息（message / digest / status），完整堆栈
+ * 留在服务端日志；这里只显示 message，未知错误给中文兜底。`reset()` 会清掉边界并
+ * 重跑当前路由的 loader（SSR 期间是 no-op）。
+ */
+function PageError({ error, reset }: ErrorProps) {
+  return (
+    <main className="mx-auto flex min-h-[70vh] w-full max-w-xl flex-col items-center justify-center gap-5 px-6 text-center">
+      <span className="bg-destructive/10 text-destructive flex size-14 items-center justify-center rounded-2xl">
+        <AlertTriangle className="size-7" aria-hidden="true" />
+      </span>
+      <div className="space-y-2">
+        <title>页面加载失败</title>
+        <h1 className="text-xl font-semibold">页面加载失败</h1>
+        <p className="text-muted-foreground text-sm">
+          {error.message || '发生未知错误，请稍后重试。'}
+        </p>
+      </div>
+      <div className="flex items-center gap-2">
+        <Button variant="outline" onClick={reset}>
+          <RotateCcw aria-hidden="true" />
+          重试
+        </Button>
+        <Link to="/" className={buttonVariants({ variant: 'ghost' })}>
+          返回首页
+        </Link>
+      </div>
+    </main>
+  )
+}
+
+/**
+ * 404 边界：未匹配的 URL 或 loader 里的 notFound() 都落到这里。
+ */
+function PageNotFound(_props: NotFoundProps) {
+  return (
+    <main className="mx-auto flex min-h-[70vh] w-full max-w-xl flex-col items-center justify-center gap-5 px-6 text-center">
+      <span className="bg-muted text-muted-foreground flex size-14 items-center justify-center rounded-2xl">
+        <Compass className="size-7" aria-hidden="true" />
+      </span>
+      <div className="space-y-2">
+        <title>找不到这个页面</title>
+        <h1 className="text-xl font-semibold">找不到这个页面</h1>
+        <p className="text-muted-foreground text-sm">
+          链接可能已过期，或者对应的余额账户已从账户列表中移除。
+        </p>
+      </div>
+      <Link to="/" className={buttonVariants()}>
+        返回余额面板
+      </Link>
+    </main>
+  )
+}
 
 /**
  * 文档外壳。
@@ -21,6 +83,8 @@ import '@xyflow/react/dist/style.css'
  */
 export const route = defineRootRoute()
   .config({ mode: 'ssg' })
+  .error(PageError)
+  .notFound(PageNotFound)
   .layout(({ children }) => (
     <html lang="zh-CN" suppressHydrationWarning>
       <head>
