@@ -284,6 +284,25 @@ describe('routing worker 的端口池', () => {
     expect(port.sent.at(-1)).toEqual({ type: 'frame', data: '{"seq":5}' })
   })
 
+  it('被判死的端口只发来 pong 时也重新收进池并恢复连接', async () => {
+    const { hub, sockets, timers } = rig()
+    const port = attach(hub)
+    const first = sockets[0]!
+    first.emit('open')
+
+    timers.tick(3)
+    await flush()
+    expect(first.closed).toBe(true)
+    expect(timers.running).toBe(false)
+
+    // 解冻后队列里堆积的 ping 先被处理，页面先回 pong（visibilitychange 可能根本不来）：
+    // 端口已经出池，但这条 pong 必须把它收回来并拉起连接，否则页面永远收不到帧。
+    port.deliver({ type: 'pong' })
+    expect(sockets).toHaveLength(2)
+    expect(sockets[1]!.closed).toBe(false)
+    expect(timers.running).toBe(true)
+  })
+
   it('每拍都回 pong 的端口一直留在池里，连接不断', async () => {
     const { hub, sockets, timers } = rig()
     const port = attach(hub)
