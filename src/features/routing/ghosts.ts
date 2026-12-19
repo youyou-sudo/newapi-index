@@ -95,6 +95,12 @@ export function syncGhosts(
     })
     changed = true
   }
+  for (const [routeId, ghost] of ghosts) {
+    if (!stageKeys.has(ghost.agentKey)) {
+      ghosts.delete(routeId)
+      changed = true
+    }
+  }
   for (const routeId of present.keys()) {
     if (ghosts.delete(routeId)) changed = true
   }

@@ -103,6 +103,18 @@ describe('syncGhosts', () => {
     expect(ghosts.size).toBe(0)
   })
 
+  it('removes an existing ghost once its agent leaves the stage', () => {
+    // 幽灵还在表里时智能体也可能后来离场：留存判定不能只在请求刚离窗时做一次。
+    const known = new Map<number, KnownTrip>([[7, { trip: trip({ routeId: 7 }), agentKey: 'a' }]])
+    const ghosts = new Map<number, GhostTrip>()
+
+    expect(syncGhosts(known, ghosts, [trip({ routeId: 8 })], () => 'a', T0)).toBe(true)
+    expect(ghosts.has(7)).toBe(true)
+
+    expect(syncGhosts(known, ghosts, [trip({ routeId: 9 })], () => 'b', T0 + 100)).toBe(true)
+    expect(ghosts.has(7)).toBe(false)
+  })
+
   it('drops the ghost when the request comes back into the window', () => {
     const running = trip({})
     const known = new Map<number, KnownTrip>([[7, { trip: running, agentKey: 'claude' }]])
