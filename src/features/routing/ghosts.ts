@@ -76,10 +76,18 @@ export function syncGhosts(
   const present = new Map<number, TripView>()
   for (const trip of current) present.set(trip.routeId, trip)
 
+  // 当前舞台上还活着的智能体稳定键：只能拿它和 entry.agentKey 比，不能用旧 trip 的
+  // agentIndex 去查新视图（离场后索引前移会指到别人身上）。
+  const stageKeys = new Set<string>()
+  for (const trip of current) {
+    const key = agentKeyOf(trip)
+    if (key !== null) stageKeys.add(key)
+  }
+
   let changed = false
   for (const [routeId, entry] of known) {
     if (present.has(routeId) || ghosts.has(routeId)) continue
-    if (entry.agentKey === null) continue
+    if (entry.agentKey === null || !stageKeys.has(entry.agentKey)) continue
     ghosts.set(routeId, {
       trip: retireTrip(entry.trip, nowMs),
       agentKey: entry.agentKey,

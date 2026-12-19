@@ -62,8 +62,9 @@ describe('syncGhosts', () => {
     const running = trip({ attempts: [attempt({ seatIndex: 1 })] })
     const known = new Map<number, KnownTrip>([[7, { trip: running, agentKey: 'claude' }]])
     const ghosts = new Map<number, GhostTrip>()
+    const stage = trip({ routeId: 8 })
 
-    const changed = syncGhosts(known, ghosts, [], () => null, T0 + 5_000)
+    const changed = syncGhosts(known, ghosts, [stage], () => 'claude', T0 + 5_000)
 
     expect(changed).toBe(true)
     const ghost = ghosts.get(7)
@@ -89,15 +90,29 @@ describe('syncGhosts', () => {
     expect(ghosts.size).toBe(0)
   })
 
+  it('does not keep a ghost when its agent is no longer on the current stage', () => {
+    // 旧请求的 agentKey 是稳定键；智能体离场后新视图里只剩别人，旧请求的 agentIndex
+    // 在新 agents 上会指到别的智能体——所以只能拿稳定键和当前舞台键集合比对。
+    const running = trip({ routeId: 7 })
+    const known = new Map<number, KnownTrip>([[7, { trip: running, agentKey: 'a' }]])
+    const ghosts = new Map<number, GhostTrip>()
+    const other = trip({ routeId: 8 })
+
+    // 当前舞台只有 'b'：旧已知请求属于 'a'，不能挂到 'b' 的线上。
+    expect(syncGhosts(known, ghosts, [other], () => 'b', T0)).toBe(false)
+    expect(ghosts.size).toBe(0)
+  })
+
   it('drops the ghost when the request comes back into the window', () => {
     const running = trip({})
     const known = new Map<number, KnownTrip>([[7, { trip: running, agentKey: 'claude' }]])
     const ghosts = new Map<number, GhostTrip>()
+    const stage = trip({ routeId: 8 })
 
-    syncGhosts(known, ghosts, [], () => 'claude', T0)
+    syncGhosts(known, ghosts, [stage], () => 'claude', T0)
     expect(ghosts.has(7)).toBe(true)
 
-    expect(syncGhosts(known, ghosts, [running], () => 'claude', T0 + 100)).toBe(true)
+    expect(syncGhosts(known, ghosts, [running, stage], () => 'claude', T0 + 100)).toBe(true)
     expect(ghosts.has(7)).toBe(false)
   })
 

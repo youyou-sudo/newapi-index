@@ -296,12 +296,16 @@ export function createRoutingStreamHub(deps: RoutingStreamHubDeps): RoutingStrea
       if (message.type === 'bye' || retired.has(port)) return
       // 端口不在池里却开口说话了：这不是噪声，而是“被判死之后又醒过来”的页面。
       // 后台标签页会被浏览器冻住定时器，收不到心跳 → 被当作死端口摘掉；解冻后它手里
-      // 还是同一个 MessagePort，只会继续发 visibility / init，而它自己并不知道被摘了。
-      // 这里不收回来，那个页面就永久停在“有端口、但永远收不到帧”，而且不会降级。
+      // 还是同一个 MessagePort，而它自己并不知道被摘了。解冻后它先发出的不一定是
+      // visibility / init：队列里堆积的 ping 可能先被处理，页面先回 pong（或协议里的
+      // 未知类型）。不收回来，那个页面就永久停在“有端口、但永远收不到帧”，而且不会降级。
       // 按可见收进来（fail-open）：掌活权仍在心跳那边，真没人的话它 2~3 个周期后又被摘掉。
       state = { hidden: false, missed: 0 }
       ports.set(port, state)
       ensureHeartbeat()
+      // 收回池必须和连接判定绑定：否则 pong / 未知消息只会补回端口，可见端口数从 0
+      // 变 1 却没人 reconcile，连接就永远拉不起来。
+      reconcile()
     }
     // 任何一条消息都证明这个页面还活着（pong 只是最便宜的那一条，不必每拍都发）。
     state.missed = 0
